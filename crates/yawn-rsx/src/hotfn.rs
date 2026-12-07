@@ -857,7 +857,8 @@ fn finish(work: Work<'_>, unit: &str) -> Option<String> {
         .iter()
         .map(|r| {
             format!(
-                "::yawn::dynamic::register_raw(concat!(module_path!(), {:?}), {} as usize);",
+                // through a pointer: a fn item cast straight to usize trips `function_casts_as_integer`
+                "::yawn::dynamic::register_raw(concat!(module_path!(), {:?}), {} as *const () as usize);",
                 r.key, r.target
             )
         })
@@ -940,6 +941,7 @@ impl fmt::Display for Entry {
         assert!(!out.contains("__yawn_body_later"));
         assert!(!out.contains("__yawn_body_fmt"));
         assert!(out.contains("\"/p/src/x.json\""));
+        assert!(out.contains("__yawn_body_add as *const () as usize"));
         for (i, l) in before.iter().enumerate() {
             if l.contains("a + b + c") || l.trim() == "s" {
                 assert_eq!(after[i], *l);
