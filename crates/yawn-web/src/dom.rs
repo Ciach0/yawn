@@ -381,6 +381,11 @@ pub fn set_string(target: &JsValue, key: &str, value: &str) {
     let _ = reflect_set(target, key, &JsValue::from_str(value));
 }
 
+/// Assigns a bool to a property (`input.checked`, `button.disabled` ...)
+pub fn set_bool(target: &JsValue, key: &str, value: bool) {
+    let _ = reflect_set(target, key, &JsValue::from_bool(value));
+}
+
 /// Milliseconds since the epoch, from the browser's clock
 pub fn now_ms() -> f64 {
     date_now()

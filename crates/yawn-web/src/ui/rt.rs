@@ -222,14 +222,30 @@ pub fn bind_prop<V: AttrValue>(
     name: &'static str,
     mut f: impl FnMut() -> V + 'static,
 ) {
-    bind_prop_dyn(node, name, Box::new(move || f().attr_value().unwrap_or_default()));
+    bind_prop_dyn(
+        node,
+        name,
+        Box::new(move || {
+            let v = f();
+            match v.flag() {
+                Some(on) => Err(on),
+                None => Ok(v.attr_value().unwrap_or_default()),
+            }
+        }),
+    );
 }
 
+/// `Err` carries a bool: `checked`, `disabled` and the like take a bool, and any string but ""
+/// reads as true
 #[inline(never)]
-fn bind_prop_dyn(node: NodeId, name: &'static str, mut f: Box<dyn FnMut() -> String>) {
-    effect(move || {
-        let v = f();
-        with_backend(|b| b.set_prop(node, name, &v));
+fn bind_prop_dyn(
+    node: NodeId,
+    name: &'static str,
+    mut f: Box<dyn FnMut() -> Result<String, bool>>,
+) {
+    effect(move || match f() {
+        Ok(v) => with_backend(|b| b.set_prop(node, name, &v)),
+        Err(on) => with_backend(|b| b.set_prop_bool(node, name, on)),
     });
 }
 

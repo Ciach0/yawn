@@ -283,6 +283,10 @@ impl Backend for WebBackend {
         dom::set_string(self.node(node), name, value);
     }
 
+    fn set_prop_bool(&mut self, node: NodeId, name: &str, value: bool) {
+        dom::set_bool(self.node(node), name, value);
+    }
+
     fn set_class(&mut self, node: NodeId, class: &str, on: bool) {
         let list = self.element(node).class_list();
         let class = intern(class);
