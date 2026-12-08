@@ -955,6 +955,7 @@ impl Dev {
                         match r {
                             Ok(()) => {}
                             Err(dynamic::SideError::Failed) => {
+                                self.report_plain(&seen, errors, &mut counts, "client");
                                 ok = false;
                                 sided = true;
                                 all = false;
@@ -1039,6 +1040,7 @@ impl Dev {
                                 match r {
                                     Ok(()) => {}
                                     Err(dynamic::SideError::Failed) => {
+                                        self.report_plain(&seen, errors, &mut counts, "server");
                                         ok = false;
                                         done = false;
                                         need_server = false;
@@ -1264,6 +1266,28 @@ impl Dev {
             v.extend(["--target-dir".into(), dir.into()]);
         }
         v
+    }
+
+    /// A failed rustc replay that left no error diagnostic: its plain stderr is all there is
+    fn report_plain(
+        &self,
+        seen: &[Parsed],
+        errors: &mut Vec<String>,
+        counts: &mut (u32, u32),
+        label: &'static str,
+    ) {
+        if seen.iter().any(|p| matches!(p, Parsed::Diagnostic(d) if d.level == Level::Error)) {
+            return;
+        }
+        for p in seen {
+            if let Parsed::Other(line) = p {
+                self.log(Level::Error, label, line);
+                counts.0 += 1;
+                if errors.len() < 6 {
+                    errors.push(line.clone());
+                }
+            }
+        }
     }
 
     fn report(
