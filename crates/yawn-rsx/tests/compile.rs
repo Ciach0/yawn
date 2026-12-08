@@ -668,6 +668,11 @@ fn server_fn_has_a_pipelined_twin_with_the_default_encoding_only() {
     assert!(rust.contains("let mut args = ::yawn::fns::ArgBuilder::new::<(i32, Vec<u8>, )>(); ::yawn::fns::IntoArg::<i32>::part(a, &mut args); ::yawn::fns::IntoArg::<Vec<u8>>::part(b, &mut args); ::yawn::fns::pipe::<Option<u8>>(::yawn::fns::Method::Post, ::core::module_path!(), \"add\", args) }"), "{rust}");
     assert!(!rust.contains("plain_p"), "only the default encoding can be piped\n{rust}");
     assert!(ok("#[get]\nfn ping() {}").contains("pub fn ping_p() -> ::yawn::fns::Pending<()> {"));
+    let none = ok("#[get]\nasync fn ping() -> u8 { 1 }");
+    assert!(
+        none.contains("let args = ::yawn::fns::ArgBuilder::new::<()>();"),
+        "no args, no `mut`\n{none}"
+    );
 }
 
 #[test]
