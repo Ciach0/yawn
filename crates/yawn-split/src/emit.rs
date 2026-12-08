@@ -201,8 +201,8 @@ pub fn split(bindgened: &[u8], g: &Graph, plan: &Plan) -> Result<Output, String>
     let table_id = base
         .tables
         .iter()
-        .find(|t| t.element_ty == walrus::RefType::Funcref && !t.elem_segments.is_empty())
-        .or_else(|| base.tables.iter().find(|t| t.element_ty == walrus::RefType::Funcref))
+        .find(|t| t.element_ty == walrus::RefType::FUNCREF && !t.elem_segments.is_empty())
+        .or_else(|| base.tables.iter().find(|t| t.element_ty == walrus::RefType::FUNCREF))
         .map(|t| t.id())
         .ok_or("the module has no function table")?;
     let table_base = base.tables.get(table_id).initial as u32;
@@ -395,7 +395,7 @@ fn emit_chunk(
     let table_id = m
         .tables
         .iter()
-        .find(|t| t.element_ty == walrus::RefType::Funcref)
+        .find(|t| t.element_ty == walrus::RefType::FUNCREF)
         .map(|t| t.id())
         .ok_or("no function table")?;
     let mem = m.memories.iter().next().map(|x| x.id());
