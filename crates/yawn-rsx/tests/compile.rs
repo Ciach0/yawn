@@ -517,7 +517,7 @@ fn a_default_must_have_a_value() {
 fn server_fn_has_a_server_and_a_client_version() {
     let src = "use x::Y;\n/// docs\n#[post]\npub async fn add(mut a: i32, b: Vec<(u8, u8)>) -> Option<Y> {\n    a += 1;\n    None\n}\n#[get]\nfn ping() {}\n#[derive(Debug)]\nstruct S;\n";
     let rust = ok(src);
-    assert!(rust.contains("/// docs\n#[cfg(not(target_arch = \"wasm32\"))]\n#[allow(clippy::unit_arg)]\npub async fn add(mut a: i32, b: Vec<(u8, u8)>) -> ::core::result::Result<Option<Y>, ::yawn::fns::Error> { ::core::result::Result::Ok(async move {\n    a += 1;"), "{rust}");
+    assert!(rust.contains("/// docs\n#[cfg(not(target_arch = \"wasm32\"))]\n#[allow(clippy::unit_arg, clippy::redundant_closure, unused_parens, unused_braces)]\npub async fn add(mut a: i32, b: Vec<(u8, u8)>) -> ::core::result::Result<Option<Y>, ::yawn::fns::Error> { ::core::result::Result::Ok(async move {\n    a += 1;"), "{rust}");
     assert!(rust.contains("pub async fn add(a: i32, b: Vec<(u8, u8)>) -> ::core::result::Result<Option<Y>, ::yawn::fns::Error> { ::yawn::fns::call::<::yawn::fns::codec::Bits, _, _>(::yawn::fns::Method::Post, ::core::module_path!(), \"add\", &(a, b, )).await }"), "{rust}");
     assert!(
         rust.contains("pub async fn ping() -> ::core::result::Result<(), ::yawn::fns::Error>"),

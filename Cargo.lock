@@ -689,7 +689,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -999,9 +999,9 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "huss-core"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9bc4f8572ad64d7e95a868e27f702e27739bd73aa0106c0e361cdd4f20bf3c9"
+checksum = "b2e7b8c1c27b7c1e8217813a1b97290a87553aaa164d9c0502d254e548ae55b1"
 dependencies = [
  "huss-runtime",
  "huss-split",
@@ -1013,15 +1013,15 @@ dependencies = [
 
 [[package]]
 name = "huss-runtime"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76e387c97c52a421528b5e16c2ba83362c50d6b78c090d1d74ffef08e141704a"
+checksum = "930b7d49d8dd797dbcdeabb53eea8608fdbf62dd7edca894bbfa3a91c3002814"
 
 [[package]]
 name = "huss-split"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94dd6e3242a2f9f43de1bfa0139f05d398704a404a797a045fdc7b49d9fcb9cc"
+checksum = "dec77db5c46f976f4bec624fc7f9748f260667bff88a6d7e94591e7fc493b208"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1030,9 +1030,9 @@ dependencies = [
 
 [[package]]
 name = "huss-transform"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98d050d74997803a08845fa2e1994a2a27d1c5b7aca99621e3547a5cf0876c02"
+checksum = "aee6eb1304903e09a7852f6c0282cdb96fc69aa4d4bdd8b561815d4e8c85806d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2214,7 +2214,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3375,7 +3375,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

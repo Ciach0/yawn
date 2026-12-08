@@ -157,7 +157,7 @@ impl Gen<'_> {
             }
             // `Ok(body)` keeps a body that doesn't match the return type an error, `()` included
             let attrs = if server {
-                "#[cfg(not(target_arch = \"wasm32\"))]\n#[allow(clippy::unit_arg)]"
+                "#[cfg(not(target_arch = \"wasm32\"))]\n#[allow(clippy::unit_arg, clippy::redundant_closure, unused_parens, unused_braces)]"
             } else {
                 "#[cfg(target_arch = \"wasm32\")]"
             };
