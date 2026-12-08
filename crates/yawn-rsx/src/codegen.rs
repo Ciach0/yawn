@@ -270,7 +270,9 @@ impl Gen<'_> {
                 let args: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
                 w.raw(&format!(" {}({}).await }}) }}", f.name, args.join(", ")));
             } else {
-                w.raw(" let mut args = ::yawn::fns::ArgBuilder::new::<(");
+                // `mut` only when parts get added, so a fn with no args doesn't warn
+                let binding = if f.params.is_empty() { "args" } else { "mut args" };
+                w.raw(&format!(" let {binding} = ::yawn::fns::ArgBuilder::new::<("));
                 for p in &f.params {
                     w.verbatim(&p.ty);
                     w.raw(", ");
