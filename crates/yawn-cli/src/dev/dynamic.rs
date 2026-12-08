@@ -144,7 +144,13 @@ fn side_argv_emit(rec: &Recorded, work: &Path, incr: &Path, emit: &str) -> Vec<S
             continue;
         }
         if a == "-C" && next.starts_with("opt-level=") {
-            argv.extend(["-C".into(), "opt-level=0".into(), "-Zub-checks=no".into()]);
+            // UB checks follow debug assertions; -Zub-checks would need nightly
+            argv.extend([
+                "-C".into(),
+                "opt-level=0".into(),
+                "-C".into(),
+                "debug-assertions=off".into(),
+            ]);
             i += 2;
             continue;
         }
