@@ -1,6 +1,8 @@
 pub(crate) mod ambient;
 pub(crate) mod backend;
 pub(crate) mod context;
+#[cfg(any(feature = "server", feature = "json"))]
+mod fragment;
 pub mod head;
 pub(crate) mod hydrate;
 pub(crate) mod keep;
@@ -19,6 +21,8 @@ mod view;
 
 pub use ambient::{is_active, is_mounted, run};
 pub use backend::{Backend, Event, FileRef, Handler, ListenerId, NodeId, Rect, RectSource};
+#[cfg(any(feature = "server", feature = "json"))]
+pub use fragment::Fragment;
 pub use keep::{carry, enable_carry};
 pub use node_ref::{Element, NodeRef, element, node_ref};
 pub use presence::presence;
@@ -42,9 +46,13 @@ pub fn set_title(title: &str) {
 
 /// Imported by every generated module
 pub mod prelude {
+    #[cfg(any(feature = "server", feature = "json"))]
+    pub use super::Fragment;
     pub use super::{Children, Class, Component, Event, Memo, NodeRef, Prop, Sig, View};
     pub use super::{
         batch, effect, memo, node_count, node_ref, on_cleanup, set_title, signal, signal_always,
         untracked,
     };
+    #[cfg(any(feature = "server", feature = "json"))]
+    pub use crate::fns::Html;
 }
