@@ -111,6 +111,20 @@ thread_local! {
     static URLS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     static FETCHERS: RefCell<HashMap<String, Fetcher>> = RefCell::new(HashMap::new());
     static REFRESHING: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    static BOOTED: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+}
+
+/// The text the page came with, the first time only: after that it lives in `PRELOADED`, where it
+/// ages and is invalidated like a download, so coming back to a page doesn't show the first copy
+#[cfg(target_arch = "wasm32")]
+fn boot_once(name: &str) -> Option<String> {
+    if BOOTED.with(|b| b.borrow().contains(name)) {
+        return None;
+    }
+    let text = crate::web::boot(name)?;
+    BOOTED.with(|b| b.borrow_mut().insert(name.to_string()));
+    remember(name, text.clone());
+    Some(text)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -275,7 +289,7 @@ fn refresh(name: &str, url: &str) {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn preload_url(name: &str, url: &str) {
-    if crate::web::boot(name).is_some() {
+    if boot_once(name).is_some() {
         return;
     }
     URLS.with(|u| u.borrow_mut().insert(name.to_string(), url.to_string()));
@@ -389,7 +403,7 @@ where
     #[cfg(target_arch = "wasm32")]
     {
         let _ = server;
-        let boot = crate::web::boot(name);
+        let boot = boot_once(name);
         let kept = cached(name);
         let booted = boot.or_else(|| kept.clone().map(|(text, _)| text));
         let missing = booted.is_none();
