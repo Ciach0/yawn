@@ -136,11 +136,20 @@ pub fn make(g: &Graph, opts: &Options) -> Plan {
         ranges.push((*a, *a + size, owner));
     }
     ranges.sort();
+    // the highest end among the ranges up to each one, so the ranges that can overlap `lo..hi` are
+    // found from the first whose running end passes `lo`
+    let mut reach: Vec<u32> = Vec::with_capacity(ranges.len());
+    let mut top = 0;
+    for r in &ranges {
+        top = top.max(r.1);
+        reach.push(top);
+    }
     for chunk in chunks.iter_mut() {
         let id = chunk.id;
         chunk.data.retain(|(a, sz)| {
             let (lo, hi) = (*a, *a + *sz);
-            ranges
+            let from = reach.partition_point(|end| *end <= lo);
+            ranges[from..]
                 .iter()
                 .take_while(|r| r.0 < hi)
                 .all(|(rl, rh, owner)| *rh <= lo || *rl >= hi || *owner == Some(id))

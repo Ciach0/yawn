@@ -42,48 +42,260 @@ fn leb(out: &mut Vec<u8>, mut v: usize) {
     }
 }
 
-/// The module with every function body except `keep` replaced by `unreachable`. Function indices stay
-/// the same, and the module is cheap to parse because a chunk needs a few bodies out of tens of
-/// thousands
-fn hollow(bytes: &[u8], keep: &BTreeSet<u32>) -> Result<Vec<u8>, String> {
-    use wasmparser::{Parser, Payload, TypeRef};
-    let mut imported = 0u32;
-    let mut section: Option<(usize, usize)> = None;
-    let mut bodies: Vec<(usize, usize)> = Vec::new();
+/// Where the parts of the bindgened module sit, read once for every chunk
+pub struct Scan {
+    sections: Vec<(u8, std::ops::Range<usize>)>,
+    imported: u32,
+    types: Vec<u32>,
+    bodies: Vec<std::ops::Range<usize>>,
+    /// a global is initialized with `ref.func`, which the renumbering of a chunk does not follow
+    keep_all: bool,
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn leb(&mut self) -> usize {
+        let (mut r, mut s) = (0usize, 0);
+        loop {
+            let x = self.b[self.i];
+            self.i += 1;
+            r |= ((x & 0x7f) as usize) << s;
+            s += 7;
+            if x < 0x80 {
+                return r;
+            }
+        }
+    }
+
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let s = &self.b[self.i..self.i + n];
+        self.i += n;
+        s
+    }
+
+    fn done(&self) -> bool {
+        self.i >= self.b.len()
+    }
+}
+
+pub fn scan(bytes: &[u8]) -> Result<Scan, String> {
+    use wasmparser::{Operator, Parser, Payload, TypeRef};
+    let mut sc = Scan {
+        sections: Vec::new(),
+        imported: 0,
+        types: Vec::new(),
+        bodies: Vec::new(),
+        keep_all: false,
+    };
+    let mut r = Reader { b: bytes, i: 8 };
+    while !r.done() {
+        let id = r.b[r.i];
+        r.i += 1;
+        let size = r.leb();
+        sc.sections.push((id, r.i..r.i + size));
+        r.i += size;
+    }
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(|e| e.to_string())? {
             Payload::ImportSection(r) => {
                 for i in r.into_imports() {
                     if matches!(i.map_err(|e| e.to_string())?.ty, TypeRef::Func(_)) {
-                        imported += 1;
+                        sc.imported += 1;
                     }
                 }
             }
-            Payload::CodeSectionStart { range, .. } => section = Some((range.start, range.end)),
-            Payload::CodeSectionEntry(b) => bodies.push((b.range().start, b.range().end)),
+            Payload::FunctionSection(r) => {
+                for t in r {
+                    sc.types.push(t.map_err(|e| e.to_string())?);
+                }
+            }
+            Payload::GlobalSection(r) => {
+                for g in r {
+                    let g = g.map_err(|e| e.to_string())?;
+                    for op in g.init_expr.get_operators_reader() {
+                        if matches!(op.map_err(|e| e.to_string())?, Operator::RefFunc { .. }) {
+                            sc.keep_all = true;
+                        }
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => sc.bodies.push(b.range()),
             _ => {}
         }
     }
-    let Some((start, end)) = section else { return Ok(bytes.to_vec()) };
-    let mut content = Vec::new();
-    leb(&mut content, bodies.len());
-    for (i, (s, e)) in bodies.iter().enumerate() {
-        if keep.contains(&(imported + i as u32)) {
-            leb(&mut content, e - s);
-            content.extend_from_slice(&bytes[*s..*e]);
-        } else {
-            content.extend_from_slice(&[3, 0, 0, 0x0b]);
-        }
+    Ok(sc)
+}
+
+fn put(out: &mut Vec<u8>, v: usize) {
+    leb(out, v);
+}
+
+/// `body` with the function every `call`, `return_call` and `ref.func` names given its new index
+fn renumber(
+    bytes: &[u8],
+    range: &std::ops::Range<usize>,
+    new_of: &dyn Fn(u32) -> u32,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    use wasmparser::{BinaryReader, FunctionBody, Operator};
+    let body = FunctionBody::new(BinaryReader::new(&bytes[range.clone()], range.start));
+    let ops = body.get_operators_reader().map_err(|e| e.to_string())?;
+    let mut items: Vec<(Option<u32>, usize)> = Vec::new();
+    for item in ops.into_iter_with_offsets() {
+        let (op, off) = item.map_err(|e| e.to_string())?;
+        let target = match op {
+            Operator::Call { function_index }
+            | Operator::ReturnCall { function_index }
+            | Operator::RefFunc { function_index } => Some(function_index),
+            _ => None,
+        };
+        items.push((target, off));
     }
-    let mut size_len = Vec::new();
-    leb(&mut size_len, end - start);
-    let head = start - 1 - size_len.len();
-    let mut out = bytes[..head].to_vec();
-    out.push(10);
-    leb(&mut out, content.len());
-    out.extend_from_slice(&content);
-    out.extend_from_slice(&bytes[end..]);
-    Ok(out)
+    let mut at = range.start;
+    for (k, (target, off)) in items.iter().enumerate() {
+        let Some(target) = target else { continue };
+        let end = items.get(k + 1).map_or(range.end, |n| n.1);
+        out.extend_from_slice(&bytes[at..off + 1]);
+        put(out, new_of(*target) as usize);
+        at = end;
+    }
+    out.extend_from_slice(&bytes[at..range.end]);
+    Ok(())
+}
+
+/// The names of the functions that stay, under their new indices
+fn rename(body: &[u8], new_of: &dyn Fn(u32) -> Option<u32>, out: &mut Vec<u8>) {
+    let mut r = Reader { b: body, i: 0 };
+    while !r.done() {
+        let id = r.b[r.i];
+        r.i += 1;
+        let size = r.leb();
+        let content = r.take(size);
+        let mut sub: Vec<u8> = Vec::new();
+        match id {
+            1 => {
+                let mut c = Reader { b: content, i: 0 };
+                let mut kept: Vec<(u32, &[u8])> = Vec::new();
+                for _ in 0..c.leb() {
+                    let idx = c.leb() as u32;
+                    let from = c.i;
+                    let len = c.leb();
+                    c.take(len);
+                    if let Some(n) = new_of(idx) {
+                        kept.push((n, &content[from..c.i]));
+                    }
+                }
+                put(&mut sub, kept.len());
+                for (n, name) in kept {
+                    put(&mut sub, n as usize);
+                    sub.extend_from_slice(name);
+                }
+            }
+            2 => {
+                let mut c = Reader { b: content, i: 0 };
+                let mut kept: Vec<(u32, &[u8])> = Vec::new();
+                for _ in 0..c.leb() {
+                    let idx = c.leb() as u32;
+                    let from = c.i;
+                    for _ in 0..c.leb() {
+                        c.leb();
+                        let len = c.leb();
+                        c.take(len);
+                    }
+                    if let Some(n) = new_of(idx) {
+                        kept.push((n, &content[from..c.i]));
+                    }
+                }
+                put(&mut sub, kept.len());
+                for (n, locals) in kept {
+                    put(&mut sub, n as usize);
+                    sub.extend_from_slice(locals);
+                }
+            }
+            _ => sub.extend_from_slice(content),
+        }
+        out.push(id);
+        put(out, sub.len());
+        out.extend_from_slice(&sub);
+    }
+}
+
+/// The module cut down to what a chunk needs: the functions in `keep` with their bodies, the ones in
+/// `needs` as empty stubs the chunk turns into imports, the imports, and nothing else of the code.
+/// Parsing is what a chunk costs, and it is proportional to the functions the module has. The second
+/// value gives the index each function had in the original module, by its new index
+fn hollow(
+    bytes: &[u8],
+    sc: &Scan,
+    keep: &BTreeSet<u32>,
+    needs: &BTreeSet<u32>,
+) -> Result<(Vec<u8>, Vec<u32>), String> {
+    let defined = sc.imported..sc.imported + sc.bodies.len() as u32;
+    let retained: Vec<u32> = if sc.keep_all {
+        defined.clone().collect()
+    } else {
+        keep.union(needs).copied().filter(|o| defined.contains(o)).collect()
+    };
+    let new_of_defined: HashMap<u32, u32> =
+        retained.iter().enumerate().map(|(j, o)| (*o, sc.imported + j as u32)).collect();
+    let new_of = |o: u32| if o < sc.imported { o } else { new_of_defined[&o] };
+    let old_of_new: Vec<u32> = (0..sc.imported).chain(retained.iter().copied()).collect();
+
+    let mut out = bytes[..8].to_vec();
+    for (id, range) in &sc.sections {
+        let body = &bytes[range.clone()];
+        let mut section = Vec::new();
+        match id {
+            0 => {
+                let mut r = Reader { b: body, i: 0 };
+                let len = r.leb();
+                let name = r.take(len);
+                if name.starts_with(b".debug") || name.starts_with(b"reloc.") || name == b"linking"
+                {
+                    continue;
+                }
+                if name == b"name" {
+                    section.extend_from_slice(&body[..r.i]);
+                    let map = |o: u32| {
+                        if o < sc.imported { Some(o) } else { new_of_defined.get(&o).copied() }
+                    };
+                    rename(&body[r.i..], &map, &mut section);
+                } else {
+                    section.extend_from_slice(body);
+                }
+            }
+            3 => {
+                put(&mut section, retained.len());
+                for o in &retained {
+                    put(&mut section, sc.types[(o - sc.imported) as usize] as usize);
+                }
+            }
+            7..=9 => continue,
+            10 => {
+                put(&mut section, retained.len());
+                for o in &retained {
+                    if keep.contains(o) {
+                        let range = &sc.bodies[(o - sc.imported) as usize];
+                        let mut b = Vec::new();
+                        renumber(bytes, range, &new_of, &mut b)?;
+                        put(&mut section, b.len());
+                        section.extend_from_slice(&b);
+                    } else {
+                        section.extend_from_slice(&[3, 0, 0, 0x0b]);
+                    }
+                }
+            }
+            _ => section.extend_from_slice(body),
+        }
+        out.push(*id);
+        put(&mut out, section.len());
+        out.extend_from_slice(&section);
+    }
+    Ok((out, old_of_new))
 }
 
 struct Used(std::collections::HashSet<FunctionId>);
@@ -128,6 +340,7 @@ fn i32_expr(v: u32) -> ConstExpr {
 }
 
 pub fn split(bindgened: &[u8], g: &Graph, plan: &Plan) -> Result<Output, String> {
+    let scanned = scan(bindgened)?;
     let mut base = parse(bindgened)?;
     strip_customs(&mut base);
     let order: Vec<FunctionId> = base.funcs.iter().map(|f| f.id()).collect();
@@ -254,9 +467,13 @@ pub fn split(bindgened: &[u8], g: &Graph, plan: &Plan) -> Result<Output, String>
                 .map(|c| {
                     let (funcs, needs, data) =
                         (&chunk_funcs[c.id], &imports_of[c.id], &plan.chunks[c.id].data);
-                    let (elem_slots, slot_of, owner) = (&elem_slots, &slot_of, &owner);
+                    let (elem_slots, slot_of, owner, scanned) =
+                        (&elem_slots, &slot_of, &owner, &scanned);
                     scope.spawn(move || {
-                        emit_chunk(bindgened, c.id, funcs, needs, data, elem_slots, slot_of, owner)
+                        emit_chunk(
+                            bindgened, scanned, c.id, funcs, needs, data, elem_slots, slot_of,
+                            owner,
+                        )
                     })
                 })
                 .collect();
@@ -347,6 +564,7 @@ pub fn split(bindgened: &[u8], g: &Graph, plan: &Plan) -> Result<Output, String>
 #[allow(clippy::too_many_arguments)]
 fn emit_chunk(
     bindgened: &[u8],
+    scanned: &Scan,
     id: usize,
     funcs: &BTreeSet<u32>,
     needs: &BTreeSet<u32>,
@@ -355,7 +573,9 @@ fn emit_chunk(
     slot_of: &BTreeMap<u32, u32>,
     owner: &HashMap<u32, usize>,
 ) -> Result<Vec<u8>, String> {
-    let hollow = hollow(bindgened, funcs)?;
+    let (hollow, old_of_new) = hollow(bindgened, scanned, funcs, needs)?;
+    let new_of: HashMap<u32, u32> =
+        old_of_new.iter().enumerate().map(|(n, o)| (*o, n as u32)).collect();
     let mut m = parse(&hollow)?;
     strip_customs(&mut m);
     let order: Vec<FunctionId> = m.funcs.iter().map(|f| f.id()).collect();
@@ -400,8 +620,8 @@ fn emit_chunk(
         .ok_or("no function table")?;
     let mem = m.memories.iter().next().map(|x| x.id());
 
-    for (o, f) in order.iter().enumerate() {
-        let o = o as u32;
+    for (n, f) in order.iter().enumerate() {
+        let o = old_of_new[n];
         if funcs.contains(&o) {
             continue;
         }
@@ -460,11 +680,11 @@ fn emit_chunk(
     }
     for (_, f) in elem_slots {
         if owner.get(f) == Some(&id) {
-            used.0.insert(order[*f as usize]);
+            used.0.insert(order[new_of[f] as usize]);
         }
     }
     for o in funcs {
-        used.0.insert(order[*o as usize]);
+        used.0.insert(order[new_of[o] as usize]);
     }
     let dead: Vec<(FunctionId, walrus::ImportId)> = m
         .funcs
@@ -496,12 +716,12 @@ fn emit_chunk(
     let mut entries: Vec<(u32, FunctionId)> = Vec::new();
     for (slot, o) in elem_slots {
         if owner.get(o) == Some(&id) {
-            entries.push((*slot, order[*o as usize]));
+            entries.push((*slot, order[new_of[o] as usize]));
         }
     }
     for o in funcs {
         if let Some(slot) = slot_of.get(o) {
-            entries.push((*slot, order[*o as usize]));
+            entries.push((*slot, order[new_of[o] as usize]));
         }
     }
     entries.sort_by_key(|e| e.0);
