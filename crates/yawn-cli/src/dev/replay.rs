@@ -183,10 +183,23 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).ok()?.modified().ok()
 }
 
-/// Changes when anything cargo needs to re-plan changes: manifests, lockfiles, config
 /// `stale` and what depends on it, among the commands of the last cargo run. The log also keeps
 /// commands of crates the build no longer has (or has under another hash, after its dependencies
 /// changed); replaying those builds against today's sources and fails.
+/// Whether `c` is how the last cargo run built its crate. Libraries are named by their hashed
+/// file; a linked binary or cdylib keeps only the crate name, so its newest command stands in.
+fn live(c: &Cmd, cmds: &HashMap<String, Cmd>, current: &HashSet<String>) -> bool {
+    if current.contains(&c.key) {
+        return true;
+    }
+    let name = c.key.rsplit_once('-').map_or(c.key.as_str(), |(n, _)| n);
+    c.linked
+        && current.contains(name)
+        && !cmds
+            .values()
+            .any(|o| o.linked && o.seq > c.seq && o.key.starts_with(&format!("{name}-")))
+}
+
 fn dependents(
     cmds: &HashMap<String, Cmd>,
     current: &HashSet<String>,
@@ -194,7 +207,7 @@ fn dependents(
 ) -> HashSet<String> {
     loop {
         let before = dirty.len();
-        for c in cmds.values().filter(|c| current.contains(&c.key)) {
+        for c in cmds.values().filter(|c| live(c, cmds, current)) {
             if c.externs.iter().any(|e| dirty.contains(e)) {
                 dirty.insert(c.key.clone());
             }
@@ -205,6 +218,7 @@ fn dependents(
     }
 }
 
+/// Changes when anything cargo needs to re-plan changes: manifests, lockfiles, config
 fn manifest_stamp(root: &Path) -> u64 {
     let mut files: Vec<PathBuf> = ["Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml"]
         .iter()
@@ -648,6 +662,13 @@ mod tests {
         (key.into(), c)
     }
 
+    fn linked(key: &str, externs: &[&str], seq: u64) -> (String, Cmd) {
+        let (key, mut c) = cmd(key, externs);
+        c.linked = true;
+        c.seq = seq;
+        (key, c)
+    }
+
     #[test]
     fn dependents_skip_commands_of_an_older_build() {
         let cmds: HashMap<String, Cmd> = [
@@ -656,14 +677,17 @@ mod tests {
             // the same crate before `added` existed: another hash, still in the log
             cmd("routes-old", &["route-1"]),
             cmd("app-1", &["routes-new"]),
+            linked("server-1", &["app-1"], 2),
+            // an older link of the same binary
+            linked("server-0", &["route-1"], 1),
         ]
         .into_iter()
         .collect();
         let current: HashSet<String> =
-            ["route-1", "routes-new", "added-1", "app-1"].map(String::from).into();
+            ["route-1", "routes-new", "added-1", "app-1", "server"].map(String::from).into();
         let mut dirty: Vec<String> =
             dependents(&cmds, &current, ["route-1".to_string()].into()).into_iter().collect();
         dirty.sort();
-        assert_eq!(dirty, ["app-1", "route-1", "routes-new"]);
+        assert_eq!(dirty, ["app-1", "route-1", "routes-new", "server-1"]);
     }
 }
