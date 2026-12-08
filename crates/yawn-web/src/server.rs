@@ -648,11 +648,10 @@ async fn events(
     let rx = s.hub.as_ref().expect("dev only route").tx.subscribe();
     let stream =
         BroadcastStream::new(rx).filter_map(|m| m.ok().map(|json| Ok(Event::default().data(json))));
-    // an empty comment now and then keeps proxies from closing a quiet stream (`Sse::keep_alive` needs axum's `tokio` feature)
-    let period = std::time::Duration::from_secs(15);
-    let ticks =
-        IntervalStream::new(tokio::time::interval_at(tokio::time::Instant::now() + period, period))
-            .map(|_| Ok(Event::default().comment("")));
+    // an empty comment now and then keeps proxies from closing a quiet stream (`Sse::keep_alive` needs axum's `tokio` feature);
+    // the first goes out at once, since some proxies (Cloudflare) hold the response back until its first byte
+    let ticks = IntervalStream::new(tokio::time::interval(std::time::Duration::from_secs(15)))
+        .map(|_| Ok(Event::default().comment("")));
     Sse::new(stream.merge(ticks))
 }
 
