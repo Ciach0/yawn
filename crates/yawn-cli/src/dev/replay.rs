@@ -184,6 +184,27 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 }
 
 /// Changes when anything cargo needs to re-plan changes: manifests, lockfiles, config
+/// `stale` and what depends on it, among the commands of the last cargo run. The log also keeps
+/// commands of crates the build no longer has (or has under another hash, after its dependencies
+/// changed); replaying those builds against today's sources and fails.
+fn dependents(
+    cmds: &HashMap<String, Cmd>,
+    current: &HashSet<String>,
+    mut dirty: HashSet<String>,
+) -> HashSet<String> {
+    loop {
+        let before = dirty.len();
+        for c in cmds.values().filter(|c| current.contains(&c.key)) {
+            if c.externs.iter().any(|e| dirty.contains(e)) {
+                dirty.insert(c.key.clone());
+            }
+        }
+        if dirty.len() == before {
+            return dirty;
+        }
+    }
+}
+
 fn manifest_stamp(root: &Path) -> u64 {
     let mut files: Vec<PathBuf> = ["Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml"]
         .iter()
@@ -496,18 +517,7 @@ impl Lane {
         if stale.is_empty() || stale.iter().any(|k| !self.cmds.contains_key(k)) {
             return None;
         }
-        let mut dirty = stale;
-        loop {
-            let before = dirty.len();
-            for c in self.cmds.values() {
-                if c.externs.iter().any(|e| dirty.contains(e)) {
-                    dirty.insert(c.key.clone());
-                }
-            }
-            if dirty.len() == before {
-                break;
-            }
-        }
+        let dirty = dependents(&self.cmds, &self.current, stale);
         let mut order: Vec<String> = Vec::new();
         let mut waves: Vec<Vec<String>> = Vec::new();
         let mut left: Vec<&String> = dirty.iter().collect();
@@ -524,6 +534,7 @@ impl Lane {
             left = rest;
         }
         let width = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let mut said = Vec::new();
         for wave in &waves {
             for chunk in wave.chunks(width) {
                 let outs: Vec<Option<std::process::Output>> = std::thread::scope(|scope| {
@@ -577,7 +588,7 @@ impl Lane {
                                 r#"{{"reason":"compiler-message","message":{line}}}"#
                             ))
                         {
-                            on(&p);
+                            said.push(p);
                         }
                     }
                     if !out.status.success() {
@@ -585,6 +596,10 @@ impl Lane {
                     }
                 }
             }
+        }
+        // only now: after a failed replay cargo builds again and reports what's really wrong
+        for p in &said {
+            on(p);
         }
         for key in &order {
             let c = &self.cmds[key];
@@ -612,5 +627,43 @@ impl Lane {
             run.artifacts.push(a);
         }
         Some(run)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(key: &str, externs: &[&str]) -> (String, Cmd) {
+        let c = Cmd {
+            argv: Vec::new(),
+            env: Vec::new(),
+            cwd: PathBuf::new(),
+            out_dir: PathBuf::new(),
+            key: key.into(),
+            externs: externs.iter().map(|e| e.to_string()).collect(),
+            linked: false,
+            seq: 0,
+        };
+        (key.into(), c)
+    }
+
+    #[test]
+    fn dependents_skip_commands_of_an_older_build() {
+        let cmds: HashMap<String, Cmd> = [
+            cmd("route-1", &[]),
+            cmd("routes-new", &["route-1", "added-1"]),
+            // the same crate before `added` existed: another hash, still in the log
+            cmd("routes-old", &["route-1"]),
+            cmd("app-1", &["routes-new"]),
+        ]
+        .into_iter()
+        .collect();
+        let current: HashSet<String> =
+            ["route-1", "routes-new", "added-1", "app-1"].map(String::from).into();
+        let mut dirty: Vec<String> =
+            dependents(&cmds, &current, ["route-1".to_string()].into()).into_iter().collect();
+        dirty.sort();
+        assert_eq!(dirty, ["app-1", "route-1", "routes-new"]);
     }
 }
