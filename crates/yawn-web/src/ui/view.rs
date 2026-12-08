@@ -165,12 +165,21 @@ impl<T: Display + Clone + 'static> IntoChild for Memo<T> {
 /// Types usable as an attribute value
 pub trait AttrValue {
     fn attr_value(self) -> Option<String>;
+
+    /// A bool, which `prop:` sets as a bool rather than as text
+    #[doc(hidden)]
+    fn flag(&self) -> Option<bool> {
+        None
+    }
 }
 
 impl AttrValue for bool {
     /// `true` sets a valueless attribute, `false` removes it
     fn attr_value(self) -> Option<String> {
         self.then(String::new)
+    }
+    fn flag(&self) -> Option<bool> {
+        Some(*self)
     }
 }
 impl<T: AttrValue> AttrValue for Option<T> {

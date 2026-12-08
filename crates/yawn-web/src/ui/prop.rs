@@ -139,4 +139,30 @@ mod tests {
         let literal = mock::mount(Box_("lit".into()));
         assert_eq!(literal.html(), "<div class=\"lit fixed\"></div>");
     }
+
+    thread_local! {
+        static ON: std::cell::Cell<Option<Sig<bool>>> = const { std::cell::Cell::new(None) };
+    }
+
+    struct Tick;
+    impl Component for Tick {
+        fn render(self) -> View {
+            let on = signal(true);
+            ON.with(|c| c.set(Some(on)));
+            let input = rt::element("input");
+            rt::bind_prop(input, "checked", move || on.get());
+            input.into()
+        }
+    }
+
+    #[test]
+    fn a_bool_prop_is_set_as_a_bool() {
+        let app = mock::mount(Tick);
+        let input = app.find("input");
+        // "" was what both true and false came out as, which the DOM reads as false
+        assert_eq!(app.prop(input, "checked").as_deref(), Some("true"));
+        let on = ON.with(|c| c.get()).unwrap();
+        crate::ui::run(|| on.set(false));
+        assert_eq!(app.prop(input, "checked").as_deref(), Some(""));
+    }
 }

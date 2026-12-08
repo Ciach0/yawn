@@ -151,6 +151,11 @@ pub trait Backend {
     fn remove_attr(&mut self, node: NodeId, name: &str);
     /// DOM property (not attribute), e.g. the `value` of an input
     fn set_prop(&mut self, node: NodeId, name: &str, value: &str);
+    /// A bool DOM property, such as `checked`. Kept as text by default, "" for false since
+    /// hydration assigns the text and the DOM reads any other string as true
+    fn set_prop_bool(&mut self, node: NodeId, name: &str, value: bool) {
+        self.set_prop(node, name, if value { "true" } else { "" })
+    }
     fn set_class(&mut self, node: NodeId, class: &str, on: bool);
     fn append(&mut self, parent: NodeId, child: NodeId);
     fn insert_before(&mut self, reference: NodeId, node: NodeId);
