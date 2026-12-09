@@ -31,10 +31,13 @@ pub fn provide<T: Clone + 'static>(value: T) {
 
 /// The value of type `T` the nearest component above provided, if any
 pub fn use_context<T: Clone + 'static>() -> Option<T> {
-    if let Some(found) =
-        ambient::is_active().then(|| ambient::with(|rt| rt.context::<T>())).flatten()
-    {
+    let active = ambient::is_active();
+    if let Some(found) = active.then(|| ambient::with(|rt| rt.context::<T>())).flatten() {
         return Some(found);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if active {
+        return None;
     }
     CONTEXT.with(|c| {
         c.borrow()
