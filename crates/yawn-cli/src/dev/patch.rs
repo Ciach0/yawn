@@ -31,13 +31,21 @@ fn module_of(lib_rs: &str, file: &Path) -> Option<Vec<String>> {
                     let mut at = stack.clone();
                     at.push(name.trim().to_string());
                     let is_mod_rs = path.file_name().is_some_and(|n| n == "mod.rs");
-                    let dir = if is_mod_rs { path.parent()?.to_path_buf() } else { path.with_extension("") };
+                    let dir = if is_mod_rs {
+                        path.parent()?.to_path_buf()
+                    } else {
+                        path.with_extension("")
+                    };
                     if path == file {
                         return Some(at);
                     }
                     if let Ok(rel) = file.strip_prefix(&dir) {
                         let mut full = at.clone();
-                        let parts: Vec<_> = rel.with_extension("").iter().map(|c| c.to_string_lossy().into_owned()).collect();
+                        let parts: Vec<_> = rel
+                            .with_extension("")
+                            .iter()
+                            .map(|c| c.to_string_lossy().into_owned())
+                            .collect();
                         full.extend(parts.into_iter().filter(|p| p != "mod"));
                         if best.as_ref().is_none_or(|(n, _)| dir.components().count() > *n) {
                             best = Some((dir.components().count(), full));
@@ -58,7 +66,14 @@ fn module_of(lib_rs: &str, file: &Path) -> Option<Vec<String>> {
 
 /// The rustc command for a library of replaced bodies: the crate's own, as cargo ran it, with the
 /// crate itself as an extern crate named `host`
-fn argv(rec: &Recorded, source: &Path, out: &Path, krate: &str, name: &str, wasm: bool) -> Option<Vec<String>> {
+fn argv(
+    rec: &Recorded,
+    source: &Path,
+    out: &Path,
+    krate: &str,
+    name: &str,
+    wasm: bool,
+) -> Option<Vec<String>> {
     let mut extra = None;
     let mut crate_name = None;
     let mut dir = None;
@@ -72,7 +87,9 @@ fn argv(rec: &Recorded, source: &Path, out: &Path, krate: &str, name: &str, wasm
         if a == "--out-dir" {
             dir = Some(next.to_string());
         }
-        if a == "-C" && let Some(e) = next.strip_prefix("extra-filename=") {
+        if a == "-C"
+            && let Some(e) = next.strip_prefix("extra-filename=")
+        {
             extra = Some(e.to_string());
         }
         i += 1;
@@ -102,7 +119,10 @@ fn argv(rec: &Recorded, source: &Path, out: &Path, krate: &str, name: &str, wasm
             i += 2;
             continue;
         }
-        if a.starts_with("--emit=") || a.starts_with("-Cincremental=") || (a.ends_with(".rs") && !a.starts_with('-')) {
+        if a.starts_with("--emit=")
+            || a.starts_with("-Cincremental=")
+            || (a.ends_with(".rs") && !a.starts_with('-'))
+        {
             i += 1;
             continue;
         }
@@ -162,7 +182,10 @@ fn source(lib_rs: &str, krate: &str, files: &[PathBuf]) -> Option<String> {
             path.push_str(m);
             node = node.children.entry(m.clone()).or_default();
         }
-        let home = std::iter::once(krate.to_string()).chain(module.iter().cloned()).collect::<Vec<_>>().join("::");
+        let home = std::iter::once(krate.to_string())
+            .chain(module.iter().cloned())
+            .collect::<Vec<_>>()
+            .join("::");
         node.text.push_str(
             &parts
                 .replace("{HOME}", &path)
@@ -214,10 +237,13 @@ fn patch_rlib(
         return Err(fallback("not a file of the split"));
     }
     let files = &leaf.files;
-    let lib_rs = std::fs::read_to_string(root.join(yawn_rsx::split::CRATES_DIR).join(&leaf.dir).join("lib.rs"))
-        .map_err(|e| fallback(e.to_string()))?;
+    let lib_rs = std::fs::read_to_string(
+        root.join(yawn_rsx::split::CRATES_DIR).join(&leaf.dir).join("lib.rs"),
+    )
+    .map_err(|e| fallback(e.to_string()))?;
     let krate = leaf.package.replace('-', "_");
-    let src = source(&lib_rs, &krate, files).ok_or_else(|| fallback("the file has bodies a library cannot take"))?;
+    let src = source(&lib_rs, &krate, files)
+        .ok_or_else(|| fallback("the file has bodies a library cannot take"))?;
     let tag = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -225,7 +251,8 @@ fn patch_rlib(
         format!("{:08x}", h.finish() as u32)
     };
     let name = format!("patch_{tag}");
-    let work = dev_dir.join(if wasm { "wasm-patch" } else { "native-patch" }).join(&leaf.dir).join(&tag);
+    let work =
+        dev_dir.join(if wasm { "wasm-patch" } else { "native-patch" }).join(&leaf.dir).join(&tag);
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| fallback(e.to_string()))?;
     let source_path = work.join("patch.rs");
@@ -238,7 +265,12 @@ fn patch_rlib(
     let ok = replay::run_recorded(&argv, &rec.env, &rec.cwd, kill, &mut |p| seen.push(p.clone()))
         .map_err(|e| fallback(e.to_string()))?;
     if std::env::var_os("YAWN_PROFILE").is_some() {
-        eprintln!("SIDE-PROF {} {}-patch {:?}", leaf.dir, if wasm { "wasm" } else { "native" }, t.elapsed());
+        eprintln!(
+            "SIDE-PROF {} {}-patch {:?}",
+            leaf.dir,
+            if wasm { "wasm" } else { "native" },
+            t.elapsed()
+        );
     }
     if !ok {
         if std::env::var_os("YAWN_PROFILE").is_some() {
@@ -253,6 +285,8 @@ fn patch_rlib(
     }
     std::fs::read_dir(work.join("out"))
         .ok()
-        .and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "rlib")))
+        .and_then(|rd| {
+            rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "rlib"))
+        })
         .ok_or_else(|| fallback("rustc produced no library"))
 }

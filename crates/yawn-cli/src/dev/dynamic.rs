@@ -651,7 +651,9 @@ impl Dynamic {
             let server_side = browser_same
                 || path.strip_prefix(&generated).is_ok_and(|rel| {
                     let rel = rel.strip_prefix(yawn_rsx::mirror::DIR).unwrap_or(rel);
-                    rel.starts_with("api") || rel.starts_with("server") || rel == Path::new("server.rs")
+                    rel.starts_with("api")
+                        || rel.starts_with("server")
+                        || rel == Path::new("server.rs")
                 });
             let owner = owners
                 .iter()
@@ -957,7 +959,9 @@ impl Dynamic {
         let t0 = std::time::Instant::now();
         match super::patch::wasm_patch(&self.root, &self.dev_dir, leaf, rec, kill, on) {
             Ok(rlib) => return self.finish_side(leaf, &rlib, dist, &work, &lld, t0),
-            Err(SideError::Fallback(why)) if prof => eprintln!("SIDE-PROF wasm patch skipped: {why}"),
+            Err(SideError::Fallback(why)) if prof => {
+                eprintln!("SIDE-PROF wasm patch skipped: {why}")
+            }
             Err(_) => {}
         }
         let argv = side_argv(rec, &work, &incr);

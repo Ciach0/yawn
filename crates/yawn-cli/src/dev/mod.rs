@@ -4,8 +4,8 @@ pub mod dynamic;
 pub mod fetch;
 mod literals;
 pub mod loading;
-mod patch;
 pub mod overlay;
+mod patch;
 pub mod project;
 pub mod replay;
 pub mod rsx;
@@ -927,18 +927,19 @@ impl Dev {
                                             ) {
                                                 Ok(rlib) => Ok(rlib),
                                                 Err(why) => {
-                                                    if std::env::var_os("YAWN_PROFILE").is_some() {
-                                                        if let dynamic::SideError::Fallback(w) = &why {
-                                                            eprintln!("SIDE-PROF patch skipped: {w}");
-                                                        }
+                                                    if std::env::var_os("YAWN_PROFILE").is_some()
+                                                        && let dynamic::SideError::Fallback(w) =
+                                                            &why
+                                                    {
+                                                        eprintln!("SIDE-PROF patch skipped: {w}");
                                                     }
                                                     dynamic::Dynamic::native_rustc(
-                                                    &dev_dir,
-                                                    "native-tmp",
-                                                    leaf,
-                                                    rec,
-                                                    &kill,
-                                                    &mut |p| seen.push(p.clone()),
+                                                        &dev_dir,
+                                                        "native-tmp",
+                                                        leaf,
+                                                        rec,
+                                                        &kill,
+                                                        &mut |p| seen.push(p.clone()),
                                                     )
                                                 }
                                             }
