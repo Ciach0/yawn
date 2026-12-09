@@ -18,7 +18,8 @@ struct State {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     transitions: bool,
     nav: Cell<u64>,
-    /// Bumped by every prefetch and navigation: a delayed prefetch runs only if it is still the latest
+    /// Bumped by every delayed prefetch and navigation: a delayed prefetch runs only if it is still the latest.
+    /// An immediate prefetch leaves it alone, so a background warm-up cannot cancel the one for a hovered link
     prefetching: Cell<u64>,
     pending: Sig<bool>,
     /// Set while a navigation of ours is applying its change: it already runs in its own transition
@@ -26,9 +27,10 @@ struct State {
 }
 
 #[cfg(target_arch = "wasm32")]
-const PRELOAD_WAIT_MS: i32 = 1500;
+/// A safety net only: the navigation goes on as soon as the data arrives or fails, this is for a request that never answers
+const PRELOAD_WAIT_MS: i32 = 15000;
 /// How long the pointer rests on a [`Link`] before its page is prefetched
-const PREFETCH_HOVER_MS: i32 = 100;
+const PREFETCH_HOVER_MS: i32 = 40;
 
 impl State {
     #[cfg(target_arch = "wasm32")]
@@ -299,19 +301,20 @@ impl Navigator {
     /// Starts downloading what the page at `url` will read, without going there: for a link that is
     /// hovered or touched, so the data is already on its way when it is clicked.
     ///
-    /// With `Some(ms)` it waits that long first and gives up if another prefetch or a navigation
+    /// With `Some(ms)` it waits that long first and gives up if another delayed prefetch or a navigation
     /// came in the meantime, so only the last of a quick run of calls (the pointer passing over a
     /// list of links) reaches the server
     pub fn prefetch(&self, url: &str, delay_ms: Option<i32>) {
+        #[cfg(target_arch = "wasm32")]
         let st = state();
-        let ticket = st.prefetching.get() + 1;
-        st.prefetching.set(ticket);
         #[cfg(target_arch = "wasm32")]
         match delay_ms {
             None => {
                 st.preload_for(url);
             }
             Some(ms) => {
+                let ticket = st.prefetching.get() + 1;
+                st.prefetching.set(ticket);
                 let (url, moved) = (url.to_string(), st.clone());
                 yawn::task::after(ms, move || {
                     if moved.prefetching.get() == ticket {
@@ -321,7 +324,7 @@ impl Navigator {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = (url, delay_ms, ticket);
+        let _ = (url, delay_ms);
     }
 
     /// Goes to `url` in place of the current history entry
