@@ -153,6 +153,13 @@ fn current(age: i64) -> bool {
     PUSHED.with(|p| p.get()) || age < FRESH_MS
 }
 
+/// Lets go of the signals the mounted resources hold: they belong to a runtime that is going away,
+/// and a text that arrives later must not try to reach them
+pub(crate) fn forget_live() {
+    #[cfg(target_arch = "wasm32")]
+    LIVE.with(|l| l.borrow_mut().clear());
+}
+
 /// Forgets every downloaded text, so the next navigation that needs one fetches it again and waits
 /// for it
 pub fn invalidate() {
@@ -417,7 +424,7 @@ where
         if kept.as_ref().is_some_and(|(_, age)| !current(*age)) {
             refresh(name, url);
         }
-        if missing {
+        if missing && !is_loading(name) {
             let (url, name) = (url.to_string(), name.to_string());
             spawn(fetch_text(url), move |text| {
                 if let Some(text) = text {

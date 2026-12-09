@@ -402,7 +402,12 @@ impl Runtime {
     }
 
     pub(crate) fn resolve(&self, id: NodeId) -> Option<usize> {
-        assert!(id.rt == self.id, "handle belongs to a different Runtime");
+        assert!(
+            id.rt == self.id,
+            "handle belongs to a different Runtime (handle from runtime {}, read in runtime {})",
+            id.rt,
+            self.id
+        );
         let i = id.idx as usize;
         (i < self.flags.len() && self.flags[i] & ALIVE != 0 && self.r#gen[i] == id.r#gen)
             .then_some(i)

@@ -617,6 +617,7 @@ pub(crate) fn release_document() {
     ROOT_SCOPE.with(|scope| *scope.borrow_mut() = None);
     BACKEND.with(|b| *b.borrow_mut() = None);
     REGIONS.with(|r| r.borrow_mut().clear());
+    super::context::forget_live();
     ambient::clear_root();
 }
 
