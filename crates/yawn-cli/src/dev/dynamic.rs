@@ -75,6 +75,8 @@ pub struct Leaf {
     /// The directory of the library, when the crate is one of the project's libraries and not a
     /// crate of the split
     pub lib: Option<PathBuf>,
+    /// The generated files of it that changed
+    pub files: Vec<PathBuf>,
 }
 
 pub enum Plan {
@@ -108,6 +110,8 @@ pub struct Dynamic {
     failures: Option<BTreeSet<String>>,
     sigs: Sigs,
     items: Items,
+    /// What the browser's build of each generated file is made of, as of the last build
+    views: BTreeMap<PathBuf, u64>,
     pub overlay: Arc<Overlay>,
     pub native_overlay: Arc<Overlay>,
     side_exports: BTreeSet<String>,
@@ -327,6 +331,7 @@ impl Dynamic {
             failures: None,
             sigs: Sigs::new(),
             items: Items::new(),
+            views: BTreeMap::new(),
             overlay: Overlay::new(dev_dir.join("overlay-wasm")),
             native_overlay: Overlay::new(dev_dir.join("overlay-native")),
             side_exports: BTreeSet::new(),
@@ -410,6 +415,7 @@ impl Dynamic {
                     server_only: false,
                     sig: false,
                     lib: Some(lib.clone()),
+                    files: Vec::new(),
                 },
             ));
         }
@@ -432,6 +438,7 @@ impl Dynamic {
                 server_only: false,
                 sig: false,
                 lib: None,
+                files: Vec::new(),
             };
             let generated = self.root.join(yawn_rsx::project::OUT_DIR);
             let mut queue: Vec<String> = vec![text];
@@ -489,6 +496,13 @@ impl Dynamic {
     /// Records the generated code the app was just built from
     pub fn remember(&mut self) {
         let (snapshot, sigs, items) = self.scan();
+        self.views = snapshot
+            .keys()
+            .filter_map(|p| {
+                let text = std::fs::read_to_string(p).ok()?;
+                Some((p.clone(), yawn_rsx::hotfn::wasm_view(&text)?))
+            })
+            .collect();
         self.items = items;
         self.snapshot = Some(snapshot);
         self.sigs = sigs;
@@ -619,10 +633,26 @@ impl Dynamic {
         let mut out: Vec<Leaf> = Vec::new();
         let generated = self.root.join(yawn_rsx::project::OUT_DIR);
         for path in changed {
-            let server_side = path.strip_prefix(&generated).is_ok_and(|rel| {
-                let rel = rel.strip_prefix(yawn_rsx::mirror::DIR).unwrap_or(rel);
-                rel.starts_with("api") || rel.starts_with("server") || rel == Path::new("server.rs")
-            });
+            let view = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| yawn_rsx::hotfn::wasm_view(&text));
+            let browser_same = match (view, self.views.get(&path)) {
+                (Some(now), Some(before)) => now == *before,
+                _ => false,
+            };
+            match view {
+                Some(now) => {
+                    self.views.insert(path.clone(), now);
+                }
+                None => {
+                    self.views.remove(&path);
+                }
+            }
+            let server_side = browser_same
+                || path.strip_prefix(&generated).is_ok_and(|rel| {
+                    let rel = rel.strip_prefix(yawn_rsx::mirror::DIR).unwrap_or(rel);
+                    rel.starts_with("api") || rel.starts_with("server") || rel == Path::new("server.rs")
+                });
             let owner = owners
                 .iter()
                 .filter(|(p, dir, _)| if *dir { path.starts_with(p) } else { *p == path })
@@ -633,10 +663,12 @@ impl Dynamic {
                     Some(known) => {
                         known.server_only &= server_side;
                         known.sig |= sig_files.contains(&path);
+                        known.files.push(path.clone());
                     }
                     None => out.push(Leaf {
                         server_only: server_side,
                         sig: sig_files.contains(&path),
+                        files: vec![path.clone()],
                         ..leaf.clone()
                     }),
                 },
@@ -921,9 +953,14 @@ impl Dynamic {
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).map_err(|e| fallback(&e.to_string()))?;
         let incr = self.dev_dir.join("dyn-incr").join(&leaf.dir);
-        let argv = side_argv(rec, &work, &incr);
         let prof = std::env::var_os("YAWN_PROFILE").is_some();
         let t0 = std::time::Instant::now();
+        match super::patch::wasm_patch(&self.root, &self.dev_dir, leaf, rec, kill, on) {
+            Ok(rlib) => return self.finish_side(leaf, &rlib, dist, &work, &lld, t0),
+            Err(SideError::Fallback(why)) if prof => eprintln!("SIDE-PROF wasm patch skipped: {why}"),
+            Err(_) => {}
+        }
+        let argv = side_argv(rec, &work, &incr);
         let ok = replay::run_recorded(&argv, &rec.env, &rec.cwd, kill, on)
             .map_err(|e| fallback(&e.to_string()))?;
         if prof {

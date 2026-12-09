@@ -56,6 +56,7 @@ pub fn generated(root: &Path, text: String, unit: &str) -> String {
         .map(|d| root.join("src").join(d))
         .unwrap_or_else(|| root.join("src"));
     crate::hotfn::set_tag(&tag_for(root));
+    crate::hotfn::PUBLICIZE.store(true, std::sync::atomic::Ordering::Relaxed);
     let out = crate::hotfn::transform(&text, &dir, unit)
         .or_else(|| crate::hotfn::statics_only(&text, unit))
         .unwrap_or(text);
@@ -156,6 +157,7 @@ fn transformed(root: &Path, file: &Path, tag: &str) -> Option<String> {
     }
     let unit = file.strip_prefix(root.join("src")).ok()?.to_string_lossy().into_owned();
     crate::hotfn::set_tag(tag);
+    crate::hotfn::PUBLICIZE.store(true, std::sync::atomic::Ordering::Relaxed);
     let out = crate::hotfn::transform(&text, file.parent()?, &unit);
     if let Ok(mut c) = cache().lock() {
         c.insert(file.to_path_buf(), (key, out.clone()));

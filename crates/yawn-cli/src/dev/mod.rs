@@ -4,6 +4,7 @@ pub mod dynamic;
 pub mod fetch;
 mod literals;
 pub mod loading;
+mod patch;
 pub mod overlay;
 pub mod project;
 pub mod replay;
@@ -915,14 +916,33 @@ impl Dev {
                                     let args: Vec<&str> = args.iter().map(String::as_str).collect();
                                     let mut seen = Vec::new();
                                     let r = match rec {
-                                        Some(rec) => dynamic::Dynamic::native_rustc(
-                                            &dev_dir,
-                                            "native-tmp",
-                                            leaf,
-                                            rec,
-                                            &kill,
-                                            &mut |p| seen.push(p.clone()),
-                                        ),
+                                        Some(rec) => {
+                                            match patch::native_patch(
+                                                &root,
+                                                &dev_dir,
+                                                leaf,
+                                                rec,
+                                                &kill,
+                                                &mut |p| seen.push(p.clone()),
+                                            ) {
+                                                Ok(rlib) => Ok(rlib),
+                                                Err(why) => {
+                                                    if std::env::var_os("YAWN_PROFILE").is_some() {
+                                                        if let dynamic::SideError::Fallback(w) = &why {
+                                                            eprintln!("SIDE-PROF patch skipped: {w}");
+                                                        }
+                                                    }
+                                                    dynamic::Dynamic::native_rustc(
+                                                    &dev_dir,
+                                                    "native-tmp",
+                                                    leaf,
+                                                    rec,
+                                                    &kill,
+                                                    &mut |p| seen.push(p.clone()),
+                                                    )
+                                                }
+                                            }
+                                        }
                                         None => dynamic::Dynamic::native_cargo(
                                             &root,
                                             leaf,
