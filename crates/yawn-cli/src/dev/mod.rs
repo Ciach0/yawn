@@ -1535,6 +1535,14 @@ impl Dev {
             }
         });
         yawn_rsx::manifest::sync_lock_back(&root);
+        if done.ok {
+            for lane in self.lanes.iter().flatten() {
+                let mut lane = lane.lock().unwrap_or_else(|e| e.into_inner());
+                if lane.kept() {
+                    lane.keep();
+                }
+            }
+        }
         done
     }
 
