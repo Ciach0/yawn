@@ -520,6 +520,7 @@ fn find_leaves(
         .flat_map(|(i, ms)| ms.iter().map(move |m| (m.as_str(), i)))
         .collect();
     let mut out = Vec::new();
+    let mut foreign: Option<BTreeSet<String>> = None;
     // what a route file needs is a function of its text and of everything but the routes
     let others = {
         use std::hash::{Hash, Hasher};
@@ -563,9 +564,8 @@ fn find_leaves(
             let mut rewritten = None;
             if let Some(r) = refined {
                 let local = crate::split_nodes::defined_types(&source).into_iter().collect();
-                if let Ok(Some(text)) =
-                    crate::ext_impl::rewrite(&source, &r.foreign_types(), &local)
-                {
+                let foreign = foreign.get_or_insert_with(|| r.foreign_types());
+                if let Ok(Some(text)) = crate::ext_impl::rewrite(&source, foreign, &local) {
                     source = text.clone();
                     rewritten = Some(text);
                 }

@@ -74,6 +74,15 @@ pub fn enabled(root: &Path) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether public functions are replaced like private ones (`[dev] hot_pub`, on by default)
+pub fn hot_pub(config: &Path) -> bool {
+    fs::read_to_string(config.join("Yawn.toml"))
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .and_then(|t| t.get("dev")?.get("hot_pub")?.as_bool())
+        .unwrap_or(true)
+}
+
 /// Starts a compile of the project `root`: which modules get mirrored is decided again. The settings
 /// are those of the application (`config`), also when `root` is one of its libraries
 pub fn begin(root: &Path, on: bool, config: &Path) {

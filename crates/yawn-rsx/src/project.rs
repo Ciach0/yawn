@@ -304,6 +304,143 @@ fn hash_of(text: &str) -> u64 {
     h.finish()
 }
 
+/// A source file compiled, mirrored and written, ready for the project to take in
+struct Prepared {
+    css: String,
+    server_fns: bool,
+    wrote: Result<bool, String>,
+}
+
+/// Everything that is done to one file on its own: compiling it (or taking the earlier result), the
+/// mirror's changes to the code, and writing the code and the map next to each other
+fn prepare_file(
+    root: &Path,
+    out: &Path,
+    display: &str,
+    source: &str,
+    stem: &str,
+    known: &crate::codegen::Registry,
+    known_key: u64,
+) -> Result<Prepared, Diagnostic> {
+    let source_key = hash_of(source);
+    let abs = root.join(display);
+    let cached = compiled_files().lock().ok().and_then(|c| {
+        c.get(&abs).filter(|f| f.source == source_key && f.known == known_key).cloned()
+    });
+    let (rust, css, map_text, server_fns) = match cached {
+        Some(f) => (f.rust, f.css, f.map, f.server_fns),
+        None => crate::compile_with(source, display, known).map(|c| {
+            let map = SourceMap { source: display.to_string(), ..c.map }.to_text();
+            if let Ok(mut files) = compiled_files().lock() {
+                files.insert(
+                    abs.clone(),
+                    CachedFile {
+                        source: source_key,
+                        known: known_key,
+                        rust: c.rust.clone(),
+                        css: c.css.clone(),
+                        map: map.clone(),
+                        server_fns: c.server_fns,
+                    },
+                );
+            }
+            (c.rust, c.css, map, c.server_fns)
+        })?,
+    };
+    let rust = crate::mirror::generated(root, rust, &format!("rsx/{stem}"));
+    let wrote = write_if_changed(&out.join(format!("{stem}.rs")), &rust)
+        .and_then(|a| write_if_changed(&out.join(format!("{stem}.map")), &map_text).map(|b| a || b))
+        .map_err(|e| e.to_string());
+    Ok(Prepared { css, server_fns, wrote })
+}
+
+/// The files that are sure to be taken in, done on all the cores at once: what the loop over the
+/// sources then has left is putting the results together in order. A file the loop is to turn down
+/// (a name that clashes, a route that does not analyze) is left out, and so is anything it would
+/// write over
+fn prepare_all(
+    root: &Path,
+    out: &Path,
+    sources: &[String],
+    folders: bool,
+    known: &crate::codegen::Registry,
+    known_key: u64,
+    modules: &BTreeMap<Vec<String>, PathBuf>,
+) -> std::collections::HashMap<String, Result<Prepared, Diagnostic>> {
+    struct Job {
+        rel: String,
+        display: String,
+        source: String,
+        stem: String,
+    }
+    let mut claimed: std::collections::BTreeSet<Vec<String>> = std::collections::BTreeSet::new();
+    let mut jobs: Vec<Job> = Vec::new();
+    for rel in sources {
+        if rel == ENTRY {
+            continue;
+        }
+        let display = format!("src/{rel}");
+        let stem = rel.trim_end_matches(".rsx");
+        let Ok(source) = fs::read_to_string(root.join(&display)) else { continue };
+        let module: Vec<String> = if folders && rel.starts_with("routes/") {
+            let component = crate::routes::component_name(stem);
+            if !crate::parser::headers(&source).iter().any(|h| h.name == component) {
+                continue;
+            }
+            match crate::routes::analyze(stem, &component) {
+                Ok(r) => r.module,
+                Err(_) => continue,
+            }
+        } else {
+            let module: Vec<String> = stem.split('/').map(str::to_string).collect();
+            if module.iter().any(|m| !is_ident(m)) {
+                continue;
+            }
+            module
+        };
+        if modules.contains_key(&module) || !claimed.insert(module.clone()) {
+            continue;
+        }
+        let stem = module.join("/");
+        if root.join("src").join(format!("{stem}.rs")).exists()
+            || root.join("src").join(&stem).join("mod.rs").exists()
+        {
+            continue;
+        }
+        jobs.push(Job { rel: rel.clone(), display, source, stem });
+    }
+    let results = std::sync::Mutex::new(std::collections::HashMap::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers =
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(jobs.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let spawned =
+                std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, || {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else { break };
+                        let done = prepare_file(
+                            root,
+                            out,
+                            &job.display,
+                            &job.source,
+                            &job.stem,
+                            known,
+                            known_key,
+                        );
+                        results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(job.rel.clone(), done);
+                    }
+                });
+            let _ = spawned;
+        }
+    });
+    results.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
 fn write_if_changed(path: &Path, content: &str) -> std::io::Result<bool> {
     if fs::read_to_string(path).is_ok_and(|old| old == content) {
         return Ok(false);
@@ -440,7 +577,7 @@ pub fn app_packages(root: &Path) -> Vec<String> {
 pub fn compile_project_with(root: &Path, split: bool) -> Result<Report, Vec<FileDiagnostic>> {
     let dynamic = split && dynamic_enabled(root);
     let mirror = dynamic && crate::mirror::enabled(root);
-    if mirror {
+    if mirror && !crate::mirror::hot_pub(root) {
         // what a public function is called from is looked for in the libraries too, and the libraries
         // compile first
         let mut dirs = vec![root.join("src")];
@@ -553,6 +690,7 @@ fn compile_own(
     let folders = folders_enabled(root);
     let mut route_files: Vec<crate::routes::Route> = Vec::new();
     let mut fn_modules: Vec<Vec<String>> = Vec::new();
+    let mut prepared = prepare_all(root, &out, &sources, folders, &known, known_key, &modules);
     for rel in &sources {
         let display = format!("src/{rel}");
         let stem = rel.trim_end_matches(".rsx");
@@ -675,40 +813,16 @@ fn compile_own(
             ));
             continue;
         }
-        let source_key = hash_of(&source);
-        let abs = root.join(&display);
-        let cached = compiled_files().lock().ok().and_then(|c| {
-            c.get(&abs).filter(|f| f.source == source_key && f.known == known_key).cloned()
-        });
-        let compiled = match cached {
-            Some(f) => Ok((f.rust, f.css, f.map, f.server_fns)),
-            None => crate::compile_with(&source, &display, &known).map(|c| {
-                let map = SourceMap { source: display.clone(), ..c.map }.to_text();
-                if let Ok(mut files) = compiled_files().lock() {
-                    files.insert(
-                        abs.clone(),
-                        CachedFile {
-                            source: source_key,
-                            known: known_key,
-                            rust: c.rust.clone(),
-                            css: c.css.clone(),
-                            map: map.clone(),
-                            server_fns: c.server_fns,
-                        },
-                    );
-                }
-                (c.rust, c.css, map, c.server_fns)
-            }),
+        let done = match prepared.remove(rel.as_str()) {
+            Some(done) => done,
+            None => prepare_file(root, &out, &display, &source, stem, &known, known_key),
         };
-        match compiled {
-            Ok((rust, file_css, map_text, server_fns)) => {
-                css.push_str(&file_css);
+        match done {
+            Ok(p) => {
+                css.push_str(&p.css);
                 let gen_path = out.join(&rust_name);
                 let map_path = out.join(format!("{stem}.map"));
-                let rust = crate::mirror::generated(root, rust, &format!("rsx/{stem}"));
-                let wrote = write_if_changed(&gen_path, &rust)
-                    .and_then(|a| write_if_changed(&map_path, &map_text).map(|b| a || b));
-                match wrote {
+                match p.wrote {
                     Ok(changed) => report.written += changed as usize,
                     Err(e) => {
                         errors.push(problem(&display, format!("cannot write generated code: {e}")))
@@ -716,7 +830,7 @@ fn compile_own(
                 }
                 keep.push(gen_path.clone());
                 keep.push(map_path);
-                if server_fns {
+                if p.server_fns {
                     fn_modules.push(module.clone());
                 }
                 modules.insert(module, gen_path);
