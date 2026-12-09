@@ -145,6 +145,11 @@ fn argv(
     ]);
     if wasm {
         v.extend(["-C".into(), "relocation-model=pic".into()]);
+        // the app's profile may optimise; a patch is thrown away with the next edit
+        v.extend(["-C".into(), "opt-level=0".into(), "-C".into(), "debug-assertions=off".into()]);
+    }
+    if huss_core::native::nightly() {
+        v.extend(["-Z".into(), "share-generics=n".into()]);
     }
     Some(v)
 }
@@ -265,17 +270,17 @@ fn patch_rlib(
     let ok = replay::run_recorded(&argv, &rec.env, &rec.cwd, kill, &mut |p| seen.push(p.clone()))
         .map_err(|e| fallback(e.to_string()))?;
     if std::env::var_os("YAWN_PROFILE").is_some() {
-        eprintln!(
+        huss_core::profile::push(format!(
             "SIDE-PROF {} {}-patch {:?}",
             leaf.dir,
             if wasm { "wasm" } else { "native" },
             t.elapsed()
-        );
+        ));
     }
     if !ok {
         if std::env::var_os("YAWN_PROFILE").is_some() {
             for p in &seen {
-                eprintln!("SIDE-PROF patch diag {p:?}");
+                huss_core::profile::push(format!("SIDE-PROF patch diag {p:?}"));
             }
         }
         return Err(fallback("the library of bodies did not build"));

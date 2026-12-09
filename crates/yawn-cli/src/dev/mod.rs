@@ -29,7 +29,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use yawn::config;
 
-const DEBOUNCE: Duration = Duration::from_millis(40);
+const DEBOUNCE: Duration = Duration::from_millis(15);
 const MAX_BURST: Duration = Duration::from_millis(400);
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 const CLIENT_BUNDLE: &str = "app";
@@ -931,7 +931,9 @@ impl Dev {
                                                         && let dynamic::SideError::Fallback(w) =
                                                             &why
                                                     {
-                                                        eprintln!("SIDE-PROF patch skipped: {w}");
+                                                        huss_core::profile::push(format!(
+                                                            "SIDE-PROF patch skipped: {w}"
+                                                        ));
                                                     }
                                                     dynamic::Dynamic::native_rustc(
                                                         &dev_dir,
@@ -1203,6 +1205,9 @@ impl Dev {
                 }
             }
             dynamic::warm(self.project.dev_dir.clone(), jobs);
+        }
+        for line in huss_core::profile::take().iter().filter(|l| !l.contains(" native-rustc ")) {
+            self.log(Level::Info, "profile", line.trim_start_matches("SIDE-PROF "));
         }
         if ok {
             self.log(
@@ -1614,6 +1619,9 @@ impl Dev {
                 Ok(r) => relinked = r,
                 Err(e) => self.log(Level::Debug, "client", format!("exports: {e}")),
             }
+            for note in std::mem::take(&mut d.notes) {
+                self.log(Level::Warn, "client", note);
+            }
             self.dynamic = Some(d);
         }
         // `fresh` isn't enough: another cargo may have built the wasm just before this run
@@ -1744,6 +1752,7 @@ impl Dev {
                             ),
                             Err(err) => self.log(Level::Debug, "server", format!("exports: {err}")),
                         }
+                        d.prewarm_native();
                     }
                     self.dynamic = Some(d);
                 }

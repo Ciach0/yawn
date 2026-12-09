@@ -105,6 +105,8 @@ pub struct Dynamic {
     native: Native,
     learned: BTreeSet<String>,
     runtime_off: bool,
+    /// What the next log line of the dev run should say about the exports
+    pub notes: Vec<String>,
     runtime_seen:
         std::collections::HashMap<PathBuf, ((std::time::SystemTime, u64), BTreeSet<String>)>,
     failures: Option<BTreeSet<String>>,
@@ -172,6 +174,11 @@ fn side_argv_emit(rec: &Recorded, work: &Path, incr: &Path, emit: &str) -> Vec<S
     }
     argv.extend(["-C".into(), "relocation-model=pic".into()]);
     argv.extend(["-C".into(), format!("incremental={}", incr.display())]);
+    // the module carries its own copies of generics: with sharing on it refers to instances that
+    // live in other crates of the app, which the app does not export
+    if huss_core::native::nightly() {
+        argv.extend(["-Z".into(), "share-generics=n".into()]);
+    }
     argv
 }
 
@@ -322,6 +329,7 @@ impl Dynamic {
             blocked: BTreeSet::new(),
             seen: Default::default(),
             runtime_off: false,
+            notes: Vec::new(),
             runtime_seen: Default::default(),
             snapshot: None,
             version: 0,
@@ -475,6 +483,11 @@ impl Dynamic {
     /// The executable the libraries of a swap resolve against
     pub fn set_app_exe(&mut self, exe: &Path) {
         self.native.set_app_exe(exe);
+    }
+
+    /// Reads the symbols of the server once it is built, so that the first swap after it does not
+    pub fn prewarm_native(&mut self) {
+        self.native.prewarm();
     }
 
     pub fn scope(&self) -> overlay::Scope {
@@ -787,7 +800,7 @@ impl Dynamic {
             on,
         )?;
         if std::env::var_os("YAWN_PROFILE").is_some() {
-            eprintln!("SIDE-PROF overlay chain {:?}", t0.elapsed());
+            huss_core::profile::push(format!("SIDE-PROF overlay chain {:?}", t0.elapsed()));
         }
         let key = built
             .iter()
@@ -836,7 +849,7 @@ impl Dynamic {
             on,
         )?;
         if std::env::var_os("YAWN_PROFILE").is_some() {
-            eprintln!("SIDE-PROF native overlay chain {:?}", t0.elapsed());
+            huss_core::profile::push(format!("SIDE-PROF native overlay chain {:?}", t0.elapsed()));
         }
         Ok(built)
     }
@@ -960,7 +973,7 @@ impl Dynamic {
         match super::patch::wasm_patch(&self.root, &self.dev_dir, leaf, rec, kill, on) {
             Ok(rlib) => return self.finish_side(leaf, &rlib, dist, &work, &lld, t0),
             Err(SideError::Fallback(why)) if prof => {
-                eprintln!("SIDE-PROF wasm patch skipped: {why}")
+                huss_core::profile::push(format!("SIDE-PROF wasm patch skipped: {why}"))
             }
             Err(_) => {}
         }
@@ -968,7 +981,7 @@ impl Dynamic {
         let ok = replay::run_recorded(&argv, &rec.env, &rec.cwd, kill, on)
             .map_err(|e| fallback(&e.to_string()))?;
         if prof {
-            eprintln!("SIDE-PROF {} rustc {:?}", leaf.dir, t0.elapsed());
+            huss_core::profile::push(format!("SIDE-PROF {} rustc {:?}", leaf.dir, t0.elapsed()));
         }
         if !ok {
             return Err(SideError::Failed);
@@ -1024,7 +1037,12 @@ impl Dynamic {
             return Err(fallback("the route library has no object code"));
         }
         if prof {
-            eprintln!("SIDE-PROF {} unshare {:?} objects {}", key, t0.elapsed(), objects.len());
+            huss_core::profile::push(format!(
+                "SIDE-PROF {} unshare {:?} objects {}",
+                key,
+                t0.elapsed(),
+                objects.len()
+            ));
         }
         self.version += 1;
         let file = format!("{}.{}.wasm", key, self.version);
@@ -1059,7 +1077,7 @@ impl Dynamic {
             return Err(fallback(&String::from_utf8_lossy(&status.stderr)));
         }
         if prof {
-            eprintln!("SIDE-PROF {} lld {:?}", key, t0.elapsed());
+            huss_core::profile::push(format!("SIDE-PROF {} lld {:?}", key, t0.elapsed()));
         }
         let bytes = std::fs::read(&out).map_err(|e| fallback(&e.to_string()))?;
         let _ = std::fs::remove_dir_all(work);
@@ -1113,7 +1131,7 @@ impl Dynamic {
             return Err(fallback(&format!("the app does not export `{m}.{n}`")));
         }
         if prof {
-            eprintln!("SIDE-PROF {} checks {:?}", key, t0.elapsed());
+            huss_core::profile::push(format!("SIDE-PROF {} checks {:?}", key, t0.elapsed()));
         }
         self.side_exports.extend(own.iter().cloned());
         let dir = self.dyn_dir(dist);
@@ -1204,24 +1222,40 @@ impl Dynamic {
             return Ok(false);
         }
         let Some(root) = root else { return Ok(false) };
-        let mut text = String::from("--export-table\n--growable-table\n");
-        for n in &wanted {
-            text.push_str("--undefined=");
-            text.push_str(n);
-            text.push_str("\n--export=");
-            text.push_str(n);
-            text.push('\n');
+        std::fs::write(self.rsp(), export_args(&wanted, &runtime, &self.learned))?;
+        let mut why: Vec<String> = Vec::new();
+        let mut ok = false;
+        // the linker names the symbols it cannot export (a few at a time): they are left out, and
+        // the rest is tried again, before the guess is given up altogether
+        for _ in 0..12 {
+            why.clear();
+            ok = replay::run_recorded(&root.argv, &root.env, &root.cwd, kill, &mut |p| match p {
+                Parsed::Diagnostic(_) | Parsed::Other(_) if why.len() < 3 => {
+                    why.push(format!("{p:?}").chars().take(6000).collect())
+                }
+                _ => {}
+            })?;
+            if ok || runtime.is_empty() {
+                break;
+            }
+            let missing = unexportable(&why.join("\n"));
+            let before = wanted.len();
+            wanted.retain(|n| !(missing.contains(n) && runtime.contains(n)));
+            if wanted.len() == before {
+                break;
+            }
+            std::fs::write(self.rsp(), export_args(&wanted, &runtime, &self.learned))?;
         }
-        std::fs::write(self.rsp(), text)?;
-        let mut ok = replay::run_recorded(&root.argv, &root.env, &root.cwd, kill, &mut |_| {})?;
         if !ok && !runtime.is_empty() {
+            let _ = std::fs::write(self.dev_dir.join("runtime-exports.log"), why.join("\n\n"));
+            self.notes.push(format!(
+                "linking the app with {} extra exports failed, so only what is needed is exported (every new symbol will cost a full build once); the reason is in {}",
+                runtime.len(),
+                self.dev_dir.join("runtime-exports.log").display()
+            ));
             // the guess about what an edit may need was wrong somewhere: keep to what is known
             wanted.retain(|n| !runtime.contains(n) || self.learned.contains(n));
-            let mut text = String::from("--export-table\n--growable-table\n");
-            for n in &wanted {
-                text.push_str(&format!("--undefined={n}\n--export={n}\n"));
-            }
-            std::fs::write(self.rsp(), text)?;
+            std::fs::write(self.rsp(), export_args(&wanted, &runtime, &self.learned))?;
             self.runtime_off = true;
             ok = replay::run_recorded(&root.argv, &root.env, &root.cwd, kill, &mut |_| {})?;
         }
@@ -1252,22 +1286,66 @@ impl Dynamic {
         // the crates of the project too: a generic function a crate of it instantiated (the first
         // `signal("1")` of a text) is shared with the ones above it, which then import it from the
         // app, where nothing calls it as long as no code of the app uses that instantiation
+        let build_root: Option<PathBuf> = project.iter().find_map(|k| {
+            let dir = out_dir_of(k)?;
+            let build = dir.ancestors().nth(3)?;
+            (build.file_name()? == "build").then(|| build.to_path_buf())
+        });
         for krate in yawn.iter().copied().chain(project.iter().map(String::as_str)) {
-            let Some(dir) = out_dir_of(krate) else { continue };
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            let prefix = format!("lib{krate}-");
-            let newest = rd
-                .flatten()
-                .filter(|e| {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    n.starts_with(&prefix) && n.ends_with(".rlib")
-                })
-                .filter_map(|e| {
-                    let m = e.metadata().ok()?;
-                    Some((m.modified().ok()?, m.len(), e.path()))
-                })
-                .max();
-            let Some((mtime, len, rlib)) = newest else { continue };
+            // the library of the `yawn-web` package is called `yawn`, and the build knows it by
+            // either name
+            let lib = if krate == "yawn_web" { "yawn" } else { krate };
+            let prefix = format!("lib{lib}-");
+            let mut newest = None;
+            for key in [krate, lib] {
+                let Some(dir) = out_dir_of(key) else { continue };
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                newest = rd
+                    .flatten()
+                    .filter(|e| {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        n.starts_with(&prefix) && n.ends_with(".rlib")
+                    })
+                    .filter_map(|e| {
+                        let m = e.metadata().ok()?;
+                        Some((m.modified().ok()?, m.len(), e.path()))
+                    })
+                    .max();
+                if newest.is_some() {
+                    break;
+                }
+            }
+            if newest.is_none()
+                && yawn.contains(&krate)
+                && let Some(build) = &build_root
+            {
+                // the build does not record the commands of the libraries it takes from elsewhere,
+                // but each of them has a directory next to the ones of the project
+                let pkg = krate.replace('_', "-");
+                if let Ok(rd) = std::fs::read_dir(build.join(&pkg)) {
+                    newest = rd
+                        .flatten()
+                        .filter_map(|v| std::fs::read_dir(v.path().join("out")).ok())
+                        .flat_map(|files| files.flatten())
+                        .filter(|e| {
+                            let n = e.file_name().to_string_lossy().into_owned();
+                            n.starts_with(&prefix) && n.ends_with(".rlib")
+                        })
+                        .filter_map(|e| {
+                            let m = e.metadata().ok()?;
+                            Some((m.modified().ok()?, m.len(), e.path()))
+                        })
+                        .max();
+                }
+            }
+            let Some((mtime, len, rlib)) = newest else {
+                if yawn.contains(&krate) {
+                    self.notes.push(format!(
+                        "no library of `{lib}` was found among the finished crates, so what it defines is not exported ahead"
+                    ));
+                }
+                continue;
+            };
             if let Some((stamp, set)) = self.runtime_seen.get(&rlib)
                 && *stamp == (mtime, len)
             {
@@ -1313,6 +1391,11 @@ impl Dynamic {
                 let Ok(data) = std::fs::read(e.path()) else { continue };
                 for (_, obj) in ar_objects(&data) {
                     if let Some(scan) = wasm_scan(obj) {
+                        // the allocator entry points are written by rustc when it links the app: the
+                        // libraries only ask for them
+                        set.extend(
+                            scan.undefined.iter().filter(|n| n.contains("___rustc")).cloned(),
+                        );
                         set.extend(
                             scan.defined
                                 .into_iter()
@@ -1320,6 +1403,25 @@ impl Dynamic {
                         );
                     }
                 }
+            }
+        }
+        // the library only asks for the entry points it calls itself; an edit may call any of them
+        let shim: Option<String> = set
+            .iter()
+            .find_map(|n| n.find("7___rustc").map(|at| n[..at + "7___rustc".len()].to_string()));
+        if let Some(shim) = shim {
+            for name in [
+                "__rust_alloc",
+                "__rust_dealloc",
+                "__rust_realloc",
+                "__rust_alloc_zeroed",
+                "__rdl_alloc",
+                "__rdl_dealloc",
+                "__rdl_realloc",
+                "__rdl_alloc_zeroed",
+            ] {
+                // an identifier that starts with an underscore is written after one more `_`
+                set.insert(format!("{shim}{}_{name}", name.len()));
             }
         }
         self.runtime_seen
@@ -1424,10 +1526,10 @@ impl Dynamic {
                     && scan.unshareable
                 {
                     if std::env::var_os("YAWN_PROFILE").is_some() {
-                        eprintln!(
+                        huss_core::profile::push(format!(
                             "BLOCKED {dir} {:?}",
                             scan.reasons.iter().take(3).collect::<Vec<_>>()
-                        );
+                        ));
                     }
                     self.blocked.insert(dir.to_string());
                 }
@@ -1672,8 +1774,12 @@ fn wasm_symbols(d: &[u8], rewrite: bool) -> Option<(Scan, Option<Vec<u8>>)> {
                             if let Some((n, undef)) = name {
                                 if undef {
                                     scan.undefined.insert(n.clone())
-                                } else {
+                                } else if !local {
+                                    // a local symbol can be neither exported nor referred to from
+                                    // another object
                                     scan.defined.insert(n.clone())
+                                } else {
+                                    false
                                 };
                                 if unshare && rewrite {
                                     table.push(1);
@@ -1712,6 +1818,38 @@ fn wasm_symbols(d: &[u8], rewrite: bool) -> Option<(Scan, Option<Vec<u8>>)> {
         }
     }
     Some((scan, (rewrite && changed).then_some(out)))
+}
+
+/// The linker's arguments for the exports: what the edits are known to need is demanded, what was
+/// only guessed is exported when something of that name is there
+fn export_args(
+    wanted: &BTreeSet<String>,
+    runtime: &BTreeSet<String>,
+    learned: &BTreeSet<String>,
+) -> String {
+    let mut text = String::from("--export-table\n--growable-table\n");
+    for n in wanted {
+        // the allocator's entry points are in every app, and only demanded ones are kept by the linker
+        let guessed = runtime.contains(n) && !learned.contains(n) && !n.contains("___rustc");
+        text.push_str(&format!(
+            "--undefined={n}\n{}={n}\n",
+            if guessed { "--export-if-defined" } else { "--export" }
+        ));
+    }
+    text
+}
+
+/// The symbols the linker says it cannot export, in its own report
+fn unexportable(report: &str) -> BTreeSet<String> {
+    const MARK: &str = "symbol exported via --export not found: ";
+    report
+        .split(MARK)
+        .skip(1)
+        .map(|rest| {
+            rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>()
+        })
+        .filter(|n| !n.is_empty())
+        .collect()
 }
 
 fn wasm_scan(d: &[u8]) -> Option<Scan> {

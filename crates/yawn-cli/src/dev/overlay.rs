@@ -247,7 +247,7 @@ pub fn run(
             jobs.into_iter().filter_map(|j| j.join().ok()).collect()
         });
         if std::env::var_os("YAWN_PROFILE_LEVELS").is_some() {
-            eprintln!("LEVEL {:?} {:?}", lt.elapsed(), names);
+            huss_core::profile::push(format!("LEVEL {:?} {:?}", lt.elapsed(), names));
         }
         for (name, ok, seen) in ran {
             for p in &seen {
