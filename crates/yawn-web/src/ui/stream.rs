@@ -51,15 +51,14 @@ export function streamOpen(url, cb, st) {
 export function streamClose(h) { h.closed = true; clearTimeout(h.timer); if (h.es) h.es.close(); }
 "#)]
     extern "C" {
-        pub type Source;
         #[wasm_bindgen(js_name = streamOpen)]
         fn stream_open(
             url: &str,
             cb: &Closure<dyn FnMut(String)>,
             st: &Closure<dyn FnMut(bool)>,
-        ) -> Source;
+        ) -> JsValue;
         #[wasm_bindgen(js_name = streamClose)]
-        fn stream_close(source: &Source);
+        fn stream_close(source: &JsValue);
     }
 
     pub fn open(
