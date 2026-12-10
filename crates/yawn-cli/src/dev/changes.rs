@@ -30,6 +30,10 @@ fn is_noise(name: &str) -> bool {
         || name.ends_with(".swp")
         || name.ends_with(".swx")
         || name.ends_with(".tmp")
+        || name.contains(".tmp.")
+        || name.ends_with(".bak")
+        || name.ends_with(".orig")
+        || (name.starts_with("sed") && name.len() == 9 && !name.contains('.'))
         || name == "4913"
 }
 
@@ -137,8 +141,9 @@ pub fn classify(
         return Some(Change::Server);
     }
 
-    // Any other source is both!!
-    rel_str.starts_with("src/").then_some(Change::Both)
+    // Any other source is both!! Ignore vanished non-.rs/.rsx temp files left by atomic saves.
+    let is_code = rel.extension().is_some_and(|e| e == "rs" || e == "rsx");
+    (rel_str.starts_with("src/") && (is_code || path.exists())).then_some(Change::Both)
 }
 
 /// Everything that changed since the last cycle
