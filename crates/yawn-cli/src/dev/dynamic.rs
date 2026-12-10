@@ -1224,7 +1224,19 @@ impl Dynamic {
         let t0 = std::time::Instant::now();
         let dep_dirs = collect_dep_dirs(std::iter::once(rec.argv.as_slice()));
         match super::patch::wasm_patch(&self.root, &self.dev_dir, leaf, rec, kill, on) {
-            Ok(rlib) => return self.finish_side(leaf, &rlib, &dep_dirs, dist, &work, &lld, t0),
+            Ok(rlib) => match self.finish_side(leaf, &rlib, &dep_dirs, dist, &work, &lld, t0) {
+                Ok(()) => return Ok(()),
+                Err(SideError::Fallback(why)) => {
+                    if prof {
+                        huss_core::profile::push(format!(
+                            "SIDE-PROF wasm patch link skipped: {why}"
+                        ));
+                    }
+                    let _ = std::fs::remove_dir_all(&work);
+                    std::fs::create_dir_all(&work).map_err(|e| fallback(&e.to_string()))?;
+                }
+                Err(e) => return Err(e),
+            },
             Err(SideError::Fallback(why)) if prof => {
                 huss_core::profile::push(format!("SIDE-PROF wasm patch skipped: {why}"))
             }
@@ -1491,7 +1503,7 @@ impl Dynamic {
         let runtime = self.runtime_symbols(out_dir_of, &project);
         wanted.extend(runtime.iter().cloned());
         wanted.extend(self.failure_symbols());
-        wanted.retain(|n| !n.contains(&routes));
+        wanted.retain(|n| !n.contains(&routes) || self.learned.contains(n));
         wanted.retain(|n| !n.starts_with("__yawn_pub_"));
         wanted.retain(|n| {
             !matches!(
@@ -1570,7 +1582,14 @@ impl Dynamic {
             return out;
         }
         out.extend(self.std_symbols());
-        let yawn = ["yawn_web", "huss_runtime", "yawn_kit", "yawn_reactivity", "yawn_router"];
+        let yawn = [
+            "yawn_web",
+            "huss_runtime",
+            "yawn_kit",
+            "yawn_reactivity",
+            "yawn_router",
+            "wasm_bindgen",
+        ];
         // the crates of the project too: a generic function a crate of it instantiated (the first
         // `signal("1")` of a text) is shared with the ones above it, which then import it from the
         // app, where nothing calls it as long as no code of the app uses that instantiation
@@ -1745,6 +1764,13 @@ impl Dynamic {
             let krate = leaf.package.replace('-', "_");
             let Some(dir) = out_dir_of(&krate) else { continue };
             wanted.extend(self.imports_of(&dir, &krate, Some(&leaf.dir))?);
+        }
+        // Export every writable/TLS variable defined in the server binary (~a few hundred
+        // symbols total, vs ~240k functions). Functions and rodata constants are already
+        // stubbed by huss without being in .dynsym, while mutable/TLS variables cannot be
+        // stubbed and must be resolved via .dynsym.
+        if let Some(vars) = huss_core::elf::elf_writable_vars(exe) {
+            wanted.extend(vars);
         }
         if wanted == self.server_exports {
             return Ok(false);
@@ -2241,6 +2267,13 @@ fn pull_dep_objects(
             if path.extension().is_none_or(|e| e != "rlib") || pulled_rlibs.contains(&path) {
                 continue;
             }
+            if let Some(stem) = path.file_name().and_then(|n| n.to_str())
+                && (stem.starts_with("libwasm_bindgen")
+                    || stem.starts_with("libjs_sys")
+                    || stem.starts_with("libweb_sys"))
+            {
+                continue;
+            }
             let Ok(data) = std::fs::read(&path) else { continue };
             if !ar_symtab_matches(&data, &remaining) {
                 continue;
@@ -2248,7 +2281,17 @@ fn pull_dep_objects(
             pulled_rlibs.insert(path.clone());
             for (name, body) in ar_objects(&data) {
                 let Some(scan) = wasm_scan(body) else { continue };
+                if !scan.writable.is_empty() || scan.unshareable {
+                    continue;
+                }
                 if !scan.defined.iter().any(|d| remaining.contains(d)) {
+                    continue;
+                }
+                // Never pull objects that depend on wasm-bindgen JS glue (side modules are not
+                // processed by wasm-bindgen-cli, so those imports would return 0 / corrupt JsValue).
+                if wasm_imports(body).is_some_and(|imps| {
+                    imps.iter().any(|(m, _)| !matches!(m.as_str(), "env" | "GOT.func" | "GOT.mem"))
+                }) {
                     continue;
                 }
                 let Ok(unshared) = wasm_unshare(body) else { continue };

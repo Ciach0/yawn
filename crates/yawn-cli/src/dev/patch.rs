@@ -70,6 +70,7 @@ fn argv(
     rec: &Recorded,
     source: &Path,
     out: &Path,
+    incr: &Path,
     krate: &str,
     name: &str,
     wasm: bool,
@@ -142,12 +143,21 @@ fn argv(
         format!("{krate}={}", rmeta.display()),
         "-C".into(),
         format!("metadata=patch{name}"),
+        "-C".into(),
+        format!("incremental={}", incr.display()),
     ]);
     if wasm {
         v.extend(["-C".into(), "relocation-model=pic".into()]);
-        // the app's profile may optimise; a patch is thrown away with the next edit
-        v.extend(["-C".into(), "opt-level=0".into(), "-C".into(), "debug-assertions=off".into()]);
     }
+    // the app's profile may optimise; a patch is thrown away with the next edit
+    v.extend([
+        "-C".into(),
+        "opt-level=0".into(),
+        "-C".into(),
+        "debuginfo=0".into(),
+        "-C".into(),
+        "debug-assertions=off".into(),
+    ]);
     if huss_core::native::nightly() {
         v.extend(["-Z".into(), "share-generics=n".into()]);
     }
@@ -262,7 +272,12 @@ fn patch_rlib(
     std::fs::create_dir_all(&work).map_err(|e| fallback(e.to_string()))?;
     let source_path = work.join("patch.rs");
     std::fs::write(&source_path, src).map_err(|e| fallback(e.to_string()))?;
-    let argv = argv(rec, &source_path, &work.join("out"), &krate, &name, wasm)
+    let incr = dev_dir
+        .join(if wasm { "wasm-patch-incr" } else { "native-patch-incr" })
+        .join(&leaf.dir)
+        .join(&tag);
+    std::fs::create_dir_all(&incr).map_err(|e| fallback(e.to_string()))?;
+    let argv = argv(rec, &source_path, &work.join("out"), &incr, &krate, &name, wasm)
         .ok_or_else(|| fallback("no metadata of the crate to build against"))?;
     std::fs::create_dir_all(work.join("out")).map_err(|e| fallback(e.to_string()))?;
     let t = std::time::Instant::now();
