@@ -420,8 +420,24 @@ impl Gen<'_> {
         self.w.raw("}\n");
         if dynamic {
             let name = &c.name;
+            let mut sig: u64 = 0xcbf29ce484222325;
+            for p in &c.params {
+                for b in p.name.as_bytes() {
+                    sig ^= *b as u64;
+                    sig = sig.wrapping_mul(0x100000001b3);
+                }
+                sig ^= b':' as u64;
+                sig = sig.wrapping_mul(0x100000001b3);
+                for b in self.src[p.ty.start..p.ty.end].bytes().filter(|b| !b.is_ascii_whitespace()) {
+                    sig ^= b as u64;
+                    sig = sig.wrapping_mul(0x100000001b3);
+                }
+                sig ^= b',' as u64;
+                sig = sig.wrapping_mul(0x100000001b3);
+            }
+            let key = format!("concat!(module_path!(), \"::{name}#{sig:016x}\")");
             self.w.raw(&format!(
-                "\n#[allow(unused_parens, unused_braces, unused_mut, clippy::all)]\nimpl {name} {{\n    #[doc(hidden)]\n    pub fn __yawn_register() {{\n        ::yawn::dynamic::register::<Self>(::core::any::type_name::<Self>(), Self::__yawn_body);\n    }}\n}}\n\n#[cfg(target_os = \"linux\")]\n#[allow(non_upper_case_globals)]\n#[used]\n#[unsafe(link_section = \".init_array\")]\nstatic __YAWN_REGISTER_{name}: extern \"C\" fn() = {{\n    extern \"C\" fn register() {{\n        {name}::__yawn_register();\n    }}\n    register\n}};\n\n#[cfg(target_os = \"macos\")]\n#[allow(non_upper_case_globals)]\n#[used]\n#[unsafe(link_section = \"__DATA,__mod_init_func\")]\nstatic __YAWN_REGISTER_MAC_{name}: extern \"C\" fn() = {{\n    extern \"C\" fn register() {{\n        {name}::__yawn_register();\n    }}\n    register\n}};\n\n#[allow(unused_parens, unused_braces, unused_mut, clippy::all)]\nimpl ::yawn::ui::Component for {name} {{\n    fn render(self) -> ::yawn::ui::View {{\n        match ::yawn::dynamic::entry::<Self>(::core::any::type_name::<Self>()) {{\n            Some(f) => f(self),\n            None => Self::__yawn_body(self),\n        }}\n    }}\n}}\n"
+                "\n#[allow(unused_parens, unused_braces, unused_mut, clippy::all)]\nimpl {name} {{\n    #[doc(hidden)]\n    pub fn __yawn_register() {{\n        ::yawn::dynamic::register::<Self>({key}, Self::__yawn_body);\n    }}\n}}\n\n#[cfg(target_os = \"linux\")]\n#[allow(non_upper_case_globals)]\n#[used]\n#[unsafe(link_section = \".init_array\")]\nstatic __YAWN_REGISTER_{name}: extern \"C\" fn() = {{\n    extern \"C\" fn register() {{\n        {name}::__yawn_register();\n    }}\n    register\n}};\n\n#[cfg(target_os = \"macos\")]\n#[allow(non_upper_case_globals)]\n#[used]\n#[unsafe(link_section = \"__DATA,__mod_init_func\")]\nstatic __YAWN_REGISTER_MAC_{name}: extern \"C\" fn() = {{\n    extern \"C\" fn register() {{\n        {name}::__yawn_register();\n    }}\n    register\n}};\n\n#[allow(unused_parens, unused_braces, unused_mut, clippy::all)]\nimpl ::yawn::ui::Component for {name} {{\n    fn render(self) -> ::yawn::ui::View {{\n        match ::yawn::dynamic::entry::<Self>({key}) {{\n            Some(f) => f(self),\n            None => Self::__yawn_body(self),\n        }}\n    }}\n}}\n"
             ));
         }
         Ok(())
