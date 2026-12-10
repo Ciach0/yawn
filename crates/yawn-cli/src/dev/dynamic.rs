@@ -236,39 +236,268 @@ fn calls(text: &str, name: &str) -> bool {
     })
 }
 
-/// The names of the items that differ between two lists of `hash@name`: the ones an edit removed,
-/// changed or added. `None` when one of them has no name, so nobody can tell who uses it
-fn touched(before: Option<&Vec<String>>, after: Option<&Vec<String>>) -> Option<BTreeSet<String>> {
-    let (before, after) = (before?, after?);
-    let mut left = after.clone();
-    let mut names = BTreeSet::new();
-    for b in before {
-        match left.iter().position(|a| a == b) {
-            Some(i) => {
-                left.swap_remove(i);
+fn item_part(entry: &str) -> Option<(&str, &str)> {
+    let (_, rest) = entry.split_once('@')?;
+    match rest.split_once(':') {
+        Some((kind, name)) => Some((kind, name)),
+        None => Some(("", rest)),
+    }
+}
+
+fn is_test_item(entry: &str) -> bool {
+    item_part(entry).is_some_and(|(k, _)| k == "x")
+}
+
+fn is_shouting(name: &str) -> bool {
+    name.len() > 1
+        && name.bytes().any(|c| c.is_ascii_uppercase())
+        && !name.bytes().any(|c| c.is_ascii_lowercase())
+}
+
+fn outside_known(text: &str) -> Option<BTreeMap<String, usize>> {
+    text.lines()
+        .rev()
+        .take(12)
+        .any(|l| l.starts_with("// yawn:outside "))
+        .then(|| yawn_rsx::hotfn::outside(text))
+}
+
+fn strip_meta(text: &str) -> &str {
+    let mut end = text.len();
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("// yawn:") {
+            end = line.as_ptr() as usize - text.as_ptr() as usize;
+        } else {
+            break;
+        }
+    }
+    &text[..end]
+}
+
+fn module_stem(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    let name = if stem == "mod" {
+        path.parent()?.file_name()?.to_string_lossy().into_owned()
+    } else {
+        stem
+    };
+    if matches!(name.as_str(), "lib" | "main" | "client" | "server") { None } else { Some(name) }
+}
+
+fn reexports(code: &str, stems: &BTreeSet<String>) -> bool {
+    let mut in_pub_use = false;
+    for line in code.lines() {
+        let t = line.trim_start();
+        if !in_pub_use
+            && (t.starts_with("pub use ") || (t.starts_with("pub(") && t.contains(") use ")))
+        {
+            in_pub_use = true;
+        }
+        if in_pub_use {
+            if stems.iter().any(|s| mentions(line, s)) {
+                return true;
             }
-            None => {
-                names.insert(b.clone());
+            if line.trim_end().ends_with(';') {
+                in_pub_use = false;
             }
         }
     }
-    names.extend(left);
-    names
-        .into_iter()
-        .map(|t| t.split_once('@').map(|(_, n)| n.to_string()).filter(|n| n != "-"))
-        .collect()
+    false
 }
 
-/// Whether every item of `before` is still in `after`, as it was, and `after` has more: the file
-/// only gained items
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TouchedItem {
+    kind: String,
+    name: String,
+    modified: bool,
+}
+
+fn touched(
+    before: Option<&Vec<String>>,
+    after: Option<&Vec<String>>,
+) -> Option<BTreeSet<TouchedItem>> {
+    let (before, after) = (before?, after?);
+    let mut left: Vec<&String> = after.iter().filter(|a| !is_test_item(a)).collect();
+    let mut removed: Vec<&String> = Vec::new();
+    for b in before.iter().filter(|b| !is_test_item(b)) {
+        match left.iter().position(|a| *a == b) {
+            Some(i) => {
+                left.swap_remove(i);
+            }
+            None => removed.push(b),
+        }
+    }
+    let mut added_names: BTreeSet<(String, String)> = BTreeSet::new();
+    for a in &left {
+        let (kind, name) = item_part(a)?;
+        if name == "-" {
+            return None;
+        }
+        added_names.insert((kind.to_string(), name.to_string()));
+    }
+    let mut out = BTreeSet::new();
+    for r in removed {
+        let (kind, name) = item_part(r)?;
+        if name == "-" {
+            return None;
+        }
+        let key = (kind.to_string(), name.to_string());
+        let modified = added_names.contains(&key);
+        out.insert(TouchedItem { kind: key.0, name: key.1, modified });
+    }
+    Some(out)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Impact {
+    Swap { dependents: Vec<PathBuf>, reexporters: Vec<PathBuf> },
+    Full(String),
+}
+
+fn assess_skeleton_change(
+    path: &Path,
+    now_text: &str,
+    items: &BTreeSet<TouchedItem>,
+    others: &[(PathBuf, String)],
+) -> Impact {
+    let own_outside = outside_known(now_text);
+    for item in items {
+        if item.kind == "c" && item.modified && is_shouting(&item.name) {
+            let Some(map) = &own_outside else {
+                return Impact::Full(format!(
+                    "{} changed `{}`, but has no outside list",
+                    path.display(),
+                    item.name
+                ));
+            };
+            if map.get(&item.name).copied().unwrap_or(0) > 1 {
+                return Impact::Full(format!(
+                    "{} changed `{}`, which is used outside swapped bodies",
+                    path.display(),
+                    item.name
+                ));
+            }
+        } else if item.kind == "r" && item.modified {
+            let Some(map) = &own_outside else {
+                return Impact::Full(format!(
+                    "{} changed `{}!`, but has no outside list",
+                    path.display(),
+                    item.name
+                ));
+            };
+            if map.get(&item.name).copied().unwrap_or(0) > 0 {
+                return Impact::Full(format!(
+                    "{} changed `{}!`, which is used outside swapped bodies",
+                    path.display(),
+                    item.name
+                ));
+            }
+        }
+    }
+
+    let direct_stem = module_stem(path);
+    let mut match_all = direct_stem.is_none();
+    let mut stems: BTreeSet<String> = direct_stem.iter().cloned().collect();
+    let mut reexporter_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    if !match_all {
+        loop {
+            let before = (stems.len(), reexporter_paths.len(), match_all);
+            for (other_path, other_text) in others {
+                if reexporter_paths.contains(other_path) {
+                    continue;
+                }
+                if reexports(strip_meta(other_text), &stems) {
+                    reexporter_paths.insert(other_path.clone());
+                    match module_stem(other_path) {
+                        Some(s) => {
+                            stems.insert(s);
+                        }
+                        None => {
+                            match_all = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (stems.len(), reexporter_paths.len(), match_all) == before {
+                break;
+            }
+        }
+    }
+
+    let mut dependents: Vec<PathBuf> = Vec::new();
+    let mut used_via_reexport = false;
+    for (other_path, other_text) in others {
+        let code = strip_meta(other_text);
+        let directly = direct_stem.as_deref().is_some_and(|s| mentions(code, s));
+        let reachable = match_all
+            || directly
+            || stems.iter().any(|s| mentions(code, s))
+            || code.contains("super::")
+            || code.contains("crate::*");
+        if !reachable {
+            continue;
+        }
+        for item in items {
+            if !mentions(code, &item.name) {
+                continue;
+            }
+            let hot_const_or_macro = item.modified
+                && ((item.kind == "c" && is_shouting(&item.name)) || item.kind == "r");
+            if hot_const_or_macro {
+                let Some(other_outside) = outside_known(other_text) else {
+                    return Impact::Full(format!(
+                        "{} changed `{}`, and {} has no outside list",
+                        path.display(),
+                        item.name,
+                        other_path.display()
+                    ));
+                };
+                if other_outside.get(&item.name).copied().unwrap_or(0) == 0 {
+                    if !dependents.contains(other_path) {
+                        dependents.push(other_path.clone());
+                    }
+                    if !directly || reexporter_paths.contains(other_path) {
+                        used_via_reexport = true;
+                    }
+                    continue;
+                }
+                return Impact::Full(format!(
+                    "{} changed `{}`, which {} uses outside swapped bodies",
+                    path.display(),
+                    item.name,
+                    other_path.display()
+                ));
+            }
+            return Impact::Full(format!(
+                "{} changed `{}`, which {} uses",
+                path.display(),
+                item.name,
+                other_path.display()
+            ));
+        }
+    }
+
+    Impact::Swap {
+        dependents,
+        reexporters: if used_via_reexport {
+            reexporter_paths.into_iter().collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
 fn only_added(before: Option<&Vec<String>>, after: Option<&Vec<String>>) -> bool {
     let (Some(before), Some(after)) = (before, after) else { return false };
-    if after.len() <= before.len() {
+    let before: Vec<&String> = before.iter().filter(|b| !is_test_item(b)).collect();
+    let mut left: Vec<&String> = after.iter().filter(|a| !is_test_item(a)).collect();
+    if left.len() <= before.len() {
         return false;
     }
-    let mut left = after.clone();
     for b in before {
-        match left.iter().position(|a| a == b) {
+        match left.iter().position(|a| *a == b) {
             Some(i) => {
                 left.swap_remove(i);
             }
@@ -531,7 +760,9 @@ impl Dynamic {
             return Plan::Full("no baseline".into());
         };
         let mut changed = Vec::new();
+        let mut dependents: BTreeSet<PathBuf> = BTreeSet::new();
         let mut fresh: Vec<PathBuf> = Vec::new();
+        let mut cached_texts: BTreeMap<PathBuf, String> = BTreeMap::new();
         for (path, now) in &next {
             match prev.get(path) {
                 Some(before) if before == now => {}
@@ -541,35 +772,50 @@ impl Dynamic {
                         changed.push(path.clone());
                         continue;
                     }
-                    let used_elsewhere =
-                        touched(prev_items.get(path), next_items.get(path)).map(|names| {
-                            let others = next.keys().filter(|p| *p != path);
-                            others
-                                .filter_map(|p| std::fs::read_to_string(p).ok())
-                                .find_map(|text| names.iter().find(|n| mentions(&text, n)).cloned())
-                        });
-                    match used_elsewhere {
-                        Some(None) => {
+                    let Some(items) = touched(prev_items.get(path), next_items.get(path)) else {
+                        return Plan::Full(format!("{} changed outside a body", path.display()));
+                    };
+                    if items.is_empty() {
+                        additive.insert(path.clone());
+                        changed.push(path.clone());
+                        continue;
+                    }
+                    if cached_texts.is_empty() {
+                        for p in next.keys() {
+                            if let Ok(text) = std::fs::read_to_string(p) {
+                                cached_texts.insert(p.clone(), text);
+                            }
+                        }
+                    }
+                    let now_text = cached_texts.get(path).map(String::as_str).unwrap_or("");
+                    let others: Vec<(PathBuf, String)> = cached_texts
+                        .iter()
+                        .filter(|(p, _)| *p != path)
+                        .map(|(p, t)| (p.clone(), t.clone()))
+                        .collect();
+                    match assess_skeleton_change(path, now_text, &items, &others) {
+                        Impact::Swap { dependents: deps, reexporters } => {
                             additive.insert(path.clone());
                             changed.push(path.clone());
+                            for r in reexporters {
+                                additive.insert(r.clone());
+                                dependents.insert(r);
+                            }
+                            for d in deps {
+                                dependents.insert(d);
+                            }
                             continue;
                         }
-                        Some(Some(name)) => {
-                            return Plan::Full(format!(
-                                "{} changed `{name}`, which other files use",
-                                path.display()
-                            ));
-                        }
-                        None => {
-                            return Plan::Full(format!(
-                                "{} changed outside a body",
-                                path.display()
-                            ));
-                        }
+                        Impact::Full(why) => return Plan::Full(why),
                     }
                 }
                 Some(_) => changed.push(path.clone()),
                 None => fresh.push(path.clone()),
+            }
+        }
+        for dep in &dependents {
+            if !changed.contains(dep) {
+                changed.push(dep.clone());
             }
         }
         if prev.keys().any(|p| !next.contains_key(p)) {
@@ -631,10 +877,11 @@ impl Dynamic {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(path) else { continue };
-                if !stems.iter().any(|m| mentions(&text, m)) {
+                let code = strip_meta(&text);
+                if !stems.iter().any(|m| mentions(code, m)) {
                     continue;
                 }
-                if let Some(name) = sig_names.iter().find(|n| calls(&text, n)) {
+                if let Some(name) = sig_names.iter().find(|n| calls(code, n)) {
                     return Plan::Full(format!(
                         "the signature of `{name}` changed and {} uses it",
                         path.display()
@@ -649,9 +896,13 @@ impl Dynamic {
             let view = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|text| yawn_rsx::hotfn::wasm_view(&text));
-            let browser_same = match (view, self.views.get(&path)) {
-                (Some(now), Some(before)) => now == *before,
-                _ => false,
+            let browser_same = if dependents.contains(&path) {
+                false
+            } else {
+                match (view, self.views.get(&path)) {
+                    (Some(now), Some(before)) => now == *before,
+                    _ => false,
+                }
             };
             match view {
                 Some(now) => {
@@ -1383,8 +1634,19 @@ impl Dynamic {
         {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
-                let std_crate =
-                    ["libstd-", "liballoc-", "libcore-"].iter().any(|p| n.starts_with(p));
+                let std_crate = [
+                    "libstd-",
+                    "liballoc-",
+                    "libcore-",
+                    "libhashbrown-",
+                    "libcompiler_builtins-",
+                    "libpanic_abort-",
+                    "libdlmalloc-",
+                    "libmemchr-",
+                    "libcfg_if-",
+                ]
+                .iter()
+                .any(|p| n.starts_with(p));
                 if !(std_crate && n.ends_with(".rlib")) {
                     continue;
                 }
@@ -1877,8 +2139,9 @@ mod touched_tests {
     fn a_removed_or_changed_item_is_named() {
         let before = v(&["a1@Dupa", "b1@Hero", "c1@Dupa"]);
         let after = v(&["b1@Hero", "d1@Dupa1", "e1@Dupa1"]);
-        let names = touched(Some(&before), Some(&after)).unwrap();
-        assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["Dupa", "Dupa1"]);
+        let items = touched(Some(&before), Some(&after)).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["Dupa"]);
         assert!(touched(Some(&before), Some(&before)).unwrap().is_empty());
     }
 

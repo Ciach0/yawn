@@ -249,7 +249,17 @@ pub fn run(
         if std::env::var_os("YAWN_PROFILE_LEVELS").is_some() {
             huss_core::profile::push(format!("LEVEL {:?} {:?}", lt.elapsed(), names));
         }
+        let mut mismatch = false;
         for (name, ok, seen) in ran {
+            let diag_mismatch = seen.iter().any(|p| match p {
+                Parsed::Diagnostic(d) => d.message.contains("two different versions of crate"),
+                Parsed::Other(s) => s.contains("two different versions of crate"),
+                _ => false,
+            });
+            if diag_mismatch {
+                mismatch = true;
+                continue;
+            }
             for p in &seen {
                 on(p);
             }
@@ -258,6 +268,9 @@ pub fn run(
                 Ok(false) => failed = true,
                 Err(e) => return Err(fallback(&format!("{name}: {e}"))),
             }
+        }
+        if mismatch {
+            return Err(fallback("two different versions of a crate in overlay"));
         }
         if failed {
             return Err(SideError::Failed);
