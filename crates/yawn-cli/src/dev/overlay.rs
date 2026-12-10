@@ -81,22 +81,27 @@ fn externs<'a>(argv: &'a [String], scope: &'a Scope) -> impl Iterator<Item = Str
     })
 }
 
-/// The recorded commands of `roots` and of every crate of the project they depend on, or the names
-/// of the crates nothing was recorded of (cargo never ran rustc for them: they were fresh)
+/// The recorded commands of `roots` and of every recorded crate of the project they depend on.
+/// Only crates in `roots` itself are required to have a recorded command; fresh upstream crates
+/// cached by cargo are not recompiled by the overlay and do not need to trigger a full rebuild.
 pub fn collect(
     scope: &Scope,
     roots: &[String],
     rec: &mut dyn FnMut(&str) -> Option<Recorded>,
 ) -> Result<BTreeMap<String, Recorded>, Vec<String>> {
+    let root_set: BTreeSet<&str> = roots.iter().map(String::as_str).collect();
     let mut out = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     let mut missing = BTreeSet::new();
     let mut queue: Vec<String> = roots.to_vec();
     while let Some(name) = queue.pop() {
-        if out.contains_key(&name) || missing.contains(&name) {
+        if !seen.insert(name.clone()) {
             continue;
         }
         let Some(r) = rec(&name) else {
-            missing.insert(name);
+            if root_set.contains(name.as_str()) {
+                missing.insert(name);
+            }
             continue;
         };
         queue.extend(externs(&r.argv, scope));

@@ -735,7 +735,8 @@ impl Dev {
                             overlay::collect(&own, &names, &mut |n| l.recorded(n))
                         })
                     };
-                    let mut missing: Vec<String> = Vec::new();
+                    let mut missing: std::collections::BTreeSet<String> =
+                        std::collections::BTreeSet::new();
                     let mut take = |found: Option<Result<_, Vec<String>>>| match found {
                         Some(Ok(map)) => Some(map),
                         Some(Err(m)) => {
@@ -746,10 +747,11 @@ impl Dev {
                     };
                     let wasm_map = if overlay_wasm { take(lane_map(0)) } else { None };
                     let native_map = if overlay_native { take(lane_map(1)) } else { None };
-                    let missing_note = if missing.is_empty() {
+                    let missing_list: Vec<String> = missing.iter().cloned().collect();
+                    let missing_note = if missing_list.is_empty() {
                         "the lane of the app has no recorded commands".to_string()
                     } else {
-                        format!("no recorded rustc command for {}", missing.join(", "))
+                        format!("no recorded rustc command for {}", missing_list.join(", "))
                     };
                     if !missing.is_empty() {
                         for leaf in d.crates() {

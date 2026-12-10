@@ -1064,10 +1064,11 @@ impl Dynamic {
             .join("+");
         let parts: Vec<(PathBuf, bool)> =
             built.iter().map(|(_, rlib, full)| (rlib.clone(), !full)).collect();
+        let dep_dirs = collect_dep_dirs(recs.values().map(|r| r.argv.as_slice()));
         let work = self.dev_dir.join("dyn-tmp").join(&key);
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).map_err(|e| fallback(&e.to_string()))?;
-        self.finish_modules(&key, &parts, dist, &work, &lld, t0)?;
+        self.finish_modules(&key, &parts, &dep_dirs, dist, &work, &lld, t0)?;
         Ok(())
     }
 
@@ -1221,8 +1222,9 @@ impl Dynamic {
         let incr = self.dev_dir.join("dyn-incr").join(&leaf.dir);
         let prof = std::env::var_os("YAWN_PROFILE").is_some();
         let t0 = std::time::Instant::now();
+        let dep_dirs = collect_dep_dirs(std::iter::once(rec.argv.as_slice()));
         match super::patch::wasm_patch(&self.root, &self.dev_dir, leaf, rec, kill, on) {
-            Ok(rlib) => return self.finish_side(leaf, &rlib, dist, &work, &lld, t0),
+            Ok(rlib) => return self.finish_side(leaf, &rlib, &dep_dirs, dist, &work, &lld, t0),
             Err(SideError::Fallback(why)) if prof => {
                 huss_core::profile::push(format!("SIDE-PROF wasm patch skipped: {why}"))
             }
@@ -1243,7 +1245,7 @@ impl Dynamic {
                 rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "rlib"))
             })
             .ok_or_else(|| fallback("rustc produced no library"))?;
-        self.finish_side(leaf, &rlib, dist, &work, &lld, t0)
+        self.finish_side(leaf, &rlib, &dep_dirs, dist, &work, &lld, t0)
     }
 
     /// The linking half of [`build_side`](Self::build_side): the module the page loads, made of the
@@ -1252,12 +1254,21 @@ impl Dynamic {
         &mut self,
         leaf: &Leaf,
         rlib: &Path,
+        dep_dirs: &[PathBuf],
         dist: &Path,
         work: &Path,
         lld: &Path,
         t0: std::time::Instant,
     ) -> Result<(), SideError> {
-        self.finish_modules(&leaf.dir, &[(rlib.to_path_buf(), false)], dist, work, lld, t0)
+        self.finish_modules(
+            &leaf.dir,
+            &[(rlib.to_path_buf(), false)],
+            dep_dirs,
+            dist,
+            work,
+            lld,
+            t0,
+        )
     }
 
     /// The module of one or more libraries: the objects of those flagged `false` go in whole, those of
@@ -1266,6 +1277,7 @@ impl Dynamic {
         &mut self,
         key: &str,
         parts: &[(PathBuf, bool)],
+        dep_dirs: &[PathBuf],
         dist: &Path,
         work: &Path,
         lld: &Path,
@@ -1298,42 +1310,6 @@ impl Dynamic {
         self.version += 1;
         let file = format!("{}.{}.wasm", key, self.version);
         let out = work.join("side.wasm");
-        let status = Command::new(lld)
-            .args([
-                "-flavor",
-                "wasm",
-                "-shared",
-                "--experimental-pic",
-                "--unresolved-symbols=import-dynamic",
-                "--no-entry",
-                "--export-dynamic",
-                "-o",
-            ])
-            .arg(&out)
-            .args(&objects)
-            .args(if lazy.is_empty() {
-                vec![]
-            } else {
-                vec![std::ffi::OsString::from("--start-lib")]
-            })
-            .args(&lazy)
-            .args(if lazy.is_empty() {
-                vec![]
-            } else {
-                vec![std::ffi::OsString::from("--end-lib")]
-            })
-            .output()
-            .map_err(|e| fallback(&e.to_string()))?;
-        if !status.status.success() {
-            return Err(fallback(&String::from_utf8_lossy(&status.stderr)));
-        }
-        if prof {
-            huss_core::profile::push(format!("SIDE-PROF {} lld {:?}", key, t0.elapsed()));
-        }
-        let bytes = std::fs::read(&out).map_err(|e| fallback(&e.to_string()))?;
-        let _ = std::fs::remove_dir_all(work);
-        let imports = wasm_imports(&bytes).ok_or_else(|| fallback("unreadable side module"))?;
-        let own: BTreeSet<String> = wasm_exports(&bytes).unwrap_or_default().into_iter().collect();
         let main: BTreeSet<String> = std::fs::read(dist.join("pkg").join("app_bg.wasm"))
             .ok()
             .and_then(|b| wasm_exports(&b))
@@ -1348,30 +1324,74 @@ impl Dynamic {
             "__memory_base",
             "__table_base",
         ];
-        let mut missing = Vec::new();
-        for (m, n) in &imports {
-            if m == "env" && SHARED.contains(&n.as_str()) {
-                continue;
+        let mut pulled_rlibs: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut extra_idx: usize = 0;
+        let mut bytes = Vec::new();
+        let mut own = BTreeSet::new();
+        for attempt in 0..4 {
+            let status = Command::new(lld)
+                .args([
+                    "-flavor",
+                    "wasm",
+                    "-shared",
+                    "--experimental-pic",
+                    "--unresolved-symbols=import-dynamic",
+                    "--no-entry",
+                    "--export-dynamic",
+                    "-o",
+                ])
+                .arg(&out)
+                .args(&objects)
+                .args(if lazy.is_empty() {
+                    vec![]
+                } else {
+                    vec![std::ffi::OsString::from("--start-lib")]
+                })
+                .args(&lazy)
+                .args(if lazy.is_empty() {
+                    vec![]
+                } else {
+                    vec![std::ffi::OsString::from("--end-lib")]
+                })
+                .output()
+                .map_err(|e| fallback(&e.to_string()))?;
+            if !status.status.success() {
+                let _ = std::fs::remove_dir_all(work);
+                return Err(fallback(&String::from_utf8_lossy(&status.stderr)));
             }
-            // what wasm-bindgen reads the types of the app with; nothing calls it at run time
-            if m == "__wbindgen_placeholder__"
-                && (matches!(
-                    n.as_str(),
-                    "__wbindgen_describe" | "__wbindgen_describe_generic_import"
-                ) || glue.contains(&format!("{n}: function")))
-            {
-                continue;
+            if prof && attempt == 0 {
+                huss_core::profile::push(format!("SIDE-PROF {} lld {:?}", key, t0.elapsed()));
             }
-            if m == "GOT.func" || m == "GOT.mem" {
-                if own.contains(n) || main.contains(n) || self.side_exports.contains(n) {
+            bytes = std::fs::read(&out).map_err(|e| fallback(&e.to_string()))?;
+            let imports = wasm_imports(&bytes).ok_or_else(|| fallback("unreadable side module"))?;
+            own = wasm_exports(&bytes).unwrap_or_default().into_iter().collect();
+            let mut missing = Vec::new();
+            for (m, n) in &imports {
+                if m == "env" && SHARED.contains(&n.as_str()) {
                     continue;
                 }
-            } else if m == "env" && (main.contains(n) || self.side_exports.contains(n)) {
-                continue;
+                // what wasm-bindgen reads the types of the app with; nothing calls it at run time
+                if m == "__wbindgen_placeholder__"
+                    && (matches!(
+                        n.as_str(),
+                        "__wbindgen_describe" | "__wbindgen_describe_generic_import"
+                    ) || glue.contains(&format!("{n}: function")))
+                {
+                    continue;
+                }
+                if m == "GOT.func" || m == "GOT.mem" {
+                    if own.contains(n) || main.contains(n) || self.side_exports.contains(n) {
+                        continue;
+                    }
+                } else if m == "env" && (main.contains(n) || self.side_exports.contains(n)) {
+                    continue;
+                }
+                missing.push((m.clone(), n.clone()));
             }
-            missing.push((m.clone(), n.clone()));
-        }
-        if let Some((m, n)) = missing.first() {
+            if missing.is_empty() {
+                break;
+            }
+            // Record learned symbols so future full builds export them too.
             for (_, n) in &missing {
                 self.learned.insert(n.clone());
             }
@@ -1379,8 +1399,25 @@ impl Dynamic {
             let mut text: Vec<&str> = vec![stamp.as_str()];
             text.extend(self.learned.iter().map(String::as_str));
             let _ = std::fs::write(self.dev_dir.join("learned.txt"), text.join("\n"));
-            return Err(fallback(&format!("the app does not export `{m}.{n}`")));
+
+            let needed: BTreeSet<String> = missing
+                .iter()
+                .filter(|(m, _)| matches!(m.as_str(), "env" | "GOT.func" | "GOT.mem"))
+                .map(|(_, n)| n.clone())
+                .collect();
+            let added = if attempt < 3 && !needed.is_empty() && needed.len() == missing.len() {
+                pull_dep_objects(&needed, dep_dirs, work, &mut pulled_rlibs, &mut extra_idx)
+            } else {
+                Vec::new()
+            };
+            if added.is_empty() {
+                let _ = std::fs::remove_dir_all(work);
+                let (m, n) = &missing[0];
+                return Err(fallback(&format!("the app does not export `{m}.{n}`")));
+            }
+            lazy.extend(added);
         }
+        let _ = std::fs::remove_dir_all(work);
         if prof {
             huss_core::profile::push(format!("SIDE-PROF {} checks {:?}", key, t0.elapsed()));
         }
@@ -2125,6 +2162,108 @@ fn wasm_unshare(d: &[u8]) -> Result<Vec<u8>, String> {
         return Err("the crate has a private mutable static".into());
     }
     Ok(out.unwrap_or_else(|| d.to_vec()))
+}
+
+fn collect_dep_dirs<'a>(argvs: impl IntoIterator<Item = &'a [String]>) -> Vec<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    for argv in argvs {
+        for (i, a) in argv.iter().enumerate() {
+            if let Some(rest) = a.strip_prefix("-L") {
+                let spec = if rest.is_empty() { argv.get(i + 1).map(String::as_str).unwrap_or("") } else { rest };
+                let path = spec
+                    .strip_prefix("dependency=")
+                    .or_else(|| spec.strip_prefix("all="))
+                    .or_else(|| spec.strip_prefix("native="))
+                    .unwrap_or(spec);
+                if !path.is_empty() {
+                    dirs.insert(PathBuf::from(path));
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("rustc")
+        .args(["--print", "target-libdir", "--target", "wasm32-unknown-unknown"])
+        .output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            dirs.insert(PathBuf::from(p));
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+fn ar_symtab_matches(data: &[u8], needed: &BTreeSet<String>) -> bool {
+    if !data.starts_with(b"!<arch>\n") || data.len() < 68 {
+        return false;
+    }
+    let header = &data[8..68];
+    let name = String::from_utf8_lossy(&header[..16]);
+    if !name.trim_end().starts_with('/') {
+        return false;
+    }
+    let size: usize = String::from_utf8_lossy(&header[48..58]).trim().parse().unwrap_or(0);
+    let Some(body) = data.get(68..68 + size) else { return false };
+    if body.len() < 4 {
+        return false;
+    }
+    let count = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    let names_start = 4 + count.saturating_mul(4);
+    let Some(strings) = body.get(names_start..) else { return false };
+    for sym in strings.split(|&b| b == 0) {
+        if let Ok(s) = std::str::from_utf8(sym)
+            && needed.contains(s)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pulls stateless `.o` members from dependency `.rlib`s that define symbols missing from `app_bg.wasm`.
+fn pull_dep_objects(
+    needed: &BTreeSet<String>,
+    dep_dirs: &[PathBuf],
+    work: &Path,
+    pulled_rlibs: &mut BTreeSet<PathBuf>,
+    extra_idx: &mut usize,
+) -> Vec<PathBuf> {
+    let mut remaining = needed.clone();
+    let mut added = Vec::new();
+    for dir in dep_dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for entry in rd.flatten() {
+            if remaining.is_empty() {
+                return added;
+            }
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "rlib") || pulled_rlibs.contains(&path) {
+                continue;
+            }
+            let Ok(data) = std::fs::read(&path) else { continue };
+            if !ar_symtab_matches(&data, &remaining) {
+                continue;
+            }
+            pulled_rlibs.insert(path.clone());
+            for (name, body) in ar_objects(&data) {
+                let Some(scan) = wasm_scan(body) else { continue };
+                if !scan.defined.iter().any(|d| remaining.contains(d)) {
+                    continue;
+                }
+                let Ok(unshared) = wasm_unshare(body) else { continue };
+                for d in &scan.defined {
+                    remaining.remove(d);
+                }
+                *extra_idx += 1;
+                let obj = work.join(format!("dep-{extra_idx}-{}", name.replace('/', "_")));
+                if std::fs::write(&obj, unshared).is_ok() {
+                    added.push(obj);
+                }
+            }
+        }
+    }
+    added
 }
 
 #[cfg(test)]
